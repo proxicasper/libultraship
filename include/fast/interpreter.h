@@ -605,6 +605,19 @@ struct VertexBlend {
 void RegisterVertexBlends(const void* vertices, std::vector<VertexBlend> blends);
 void UnregisterVertexBlends(const void* vertices);
 
+// Skin meshes (Artist Hub): a vertex whose flag is SKIN_VERTEX_FLAG is drawn at the weighted
+// sum of its influences, each a position in the space of the matrix at segment 0x0D slot
+// `slot` (a full model matrix). Influences of vertex i are influences[starts[i]..starts[i+1]).
+constexpr uint16_t SKIN_VERTEX_FLAG = 0x5348;
+struct SkinInfluence {
+    uint16_t slot = 0;
+    float weight = 0.0f;
+    float pos[3] = { 0.0f, 0.0f, 0.0f };
+};
+void RegisterSkinVertices(const void* vertices, std::vector<uint32_t> starts,
+                          std::vector<SkinInfluence> influences);
+void UnregisterSkinVertices(const void* vertices);
+
 } // namespace Fast
 
 extern "C" void gfx_texture_cache_clear();

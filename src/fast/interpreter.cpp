@@ -18,6 +18,7 @@
 #include <vector>
 #include <list>
 #include <stack>
+#include <array>
 #include "fast/resource/type/Light.h"
 
 #ifndef _LANGUAGE_C
@@ -1595,6 +1596,23 @@ void UnregisterVertexBlends(const void* vertices) {
     sVertexBlends.erase((uintptr_t)vertices);
 }
 
+namespace {
+struct SkinArray {
+    std::vector<uint32_t> starts;
+    std::vector<SkinInfluence> influences;
+};
+std::map<uintptr_t, SkinArray> sSkinVertices;
+} // namespace
+
+void RegisterSkinVertices(const void* vertices, std::vector<uint32_t> starts,
+                          std::vector<SkinInfluence> influences) {
+    sSkinVertices[(uintptr_t)vertices] = SkinArray{ std::move(starts), std::move(influences) };
+}
+
+void UnregisterSkinVertices(const void* vertices) {
+    sSkinVertices.erase((uintptr_t)vertices);
+}
+
 void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
     float matrix[4][4];
     ReadMatrix(addr, matrix);
@@ -1680,6 +1698,22 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             }
         }
     }
+    // Skin vertices in this load: the registered skin buffer holding it, and this load's first index.
+    const SkinArray* skin = nullptr;
+    size_t skinFirst = 0;
+    if (!sSkinVertices.empty() && vertices != nullptr) {
+        auto found = sSkinVertices.upper_bound((uintptr_t)vertices);
+        if (found != sSkinVertices.begin()) {
+            --found;
+            size_t offset = (uintptr_t)vertices - found->first;
+            if (offset % sizeof(F3DVtx) == 0 && offset / sizeof(F3DVtx) + 1 < found->second.starts.size()) {
+                skin = &found->second;
+                skinFirst = offset / sizeof(F3DVtx);
+            }
+        }
+    }
+    // Limb matrices (times P) already read in this load, by slot.
+    std::unordered_map<uint16_t, std::array<float, 16>> skinMatrices;
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
         const F3DVtx_t* v = &vertices[i].v;
         const F3DVtx_tn* vn = &vertices[i].n;
@@ -1702,7 +1736,38 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         float w = v->ob[0] * mRsp->MP_matrix[0][3] + v->ob[1] * mRsp->MP_matrix[1][3] +
                   v->ob[2] * mRsp->MP_matrix[2][3] + mRsp->MP_matrix[3][3];
 
-        if (blends != nullptr && blendFirst + i < blends->size()) {
+        if (skin != nullptr && v->flag == SKIN_VERTEX_FLAG && skinFirst + i + 1 < skin->starts.size()) {
+            float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float weightSum = 0.0f;
+            for (uint32_t k = skin->starts[skinFirst + i]; k < skin->starts[skinFirst + i + 1]; k++) {
+                const SkinInfluence& influence = skin->influences[k];
+                weightSum += influence.weight;
+                auto cached = skinMatrices.find(influence.slot);
+                if (cached == skinMatrices.end()) {
+                    float limbMtx[4][4];
+                    float limbMP[4][4];
+                    ReadMatrix((const int32_t*)SegAddr(0x0D000001 + (uintptr_t)influence.slot * 0x40), limbMtx);
+                    MatrixMul(limbMP, limbMtx, mRsp->P_matrix);
+                    std::array<float, 16> flat;
+                    memcpy(flat.data(), limbMP, sizeof(limbMP));
+                    cached = skinMatrices.emplace(influence.slot, flat).first;
+                }
+                const float* m = cached->second.data();
+                for (int c = 0; c < 4; c++) {
+                    sum[c] += influence.weight * (influence.pos[0] * m[0 * 4 + c] + influence.pos[1] * m[1 * 4 + c] +
+                                                  influence.pos[2] * m[2 * 4 + c] + m[3 * 4 + c]);
+                }
+            }
+            // Weights that don't add up to 1 pull the vertex toward the model's origin, as the
+            // game's own skinning does (the skin mesh is drawn under the model matrix).
+            for (int c = 0; c < 4; c++) {
+                sum[c] += (1.0f - weightSum) * mRsp->MP_matrix[3][c];
+            }
+            x = sum[0];
+            y = sum[1];
+            z = sum[2];
+            w = sum[3];
+        } else if (blends != nullptr && blendFirst + i < blends->size()) {
             const VertexBlend& blend = (*blends)[blendFirst + i];
             if (blend.weight != 0) {
                 float boneMtx[4][4];
