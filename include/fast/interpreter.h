@@ -466,6 +466,8 @@ class Interpreter {
     void SetResolvedResourceCacheEnabled(bool enabled);
 
     void GfxSpMatrix(uint8_t params, const int32_t* addr);
+    // Reads a game matrix, using the frame-interpolated copy when there is one.
+    void ReadMatrix(const int32_t* addr, float matrix[4][4]);
     void GfxSpPopMatrix(uint32_t count);
     void GfxSpVertex(size_t numVertices, size_t destIndex, const F3DVtx* vertices);
     void GfxSpModifyVertex(uint16_t vtxIdx, uint8_t where, uint32_t val);
@@ -591,6 +593,17 @@ void gfx_push_current_dir(char* path);
 int32_t gfx_check_image_signature(const char* imgData);
 const char* gfx_get_shader(int16_t id);
 const char* GfxGetOpcodeName(int8_t opcode);
+
+// Two-bone vertex blending (Artist Hub). A registered vertex array's vertices are drawn at the
+// mix of their own matrix's placement and a second bone's: segment 0x0D slot `slot`, with
+// the vertex at `pos` in that bone's space, weighted weight/255. weight 0 = not blended.
+struct VertexBlend {
+    uint16_t slot = 0;
+    uint8_t weight = 0;
+    int16_t pos[3] = { 0, 0, 0 };
+};
+void RegisterVertexBlends(const void* vertices, std::vector<VertexBlend> blends);
+void UnregisterVertexBlends(const void* vertices);
 
 } // namespace Fast
 

@@ -1555,9 +1555,7 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
     Interpreter::NormalizeVector(coeffs);
 }
 
-void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
-    float matrix[4][4];
-
+void Interpreter::ReadMatrix(const int32_t* addr, float matrix[4][4]) {
     if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 4; j++) {
@@ -1579,10 +1577,27 @@ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
         }
 #else
         // For a modified GBI where fixed point values are replaced with floats
-        memcpy(matrix, addr, sizeof(matrix));
+        memcpy(matrix, addr, sizeof(float) * 16);
 #endif
     }
+}
 
+namespace {
+// Vertex arrays with blended vertices, by start address.
+std::map<uintptr_t, std::vector<VertexBlend>> sVertexBlends;
+} // namespace
+
+void RegisterVertexBlends(const void* vertices, std::vector<VertexBlend> blends) {
+    sVertexBlends[(uintptr_t)vertices] = std::move(blends);
+}
+
+void UnregisterVertexBlends(const void* vertices) {
+    sVertexBlends.erase((uintptr_t)vertices);
+}
+
+void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
+    float matrix[4][4];
+    ReadMatrix(addr, matrix);
     const int8_t mtx_projection = get_attr(MTX_PROJECTION);
     const int8_t mtx_load = get_attr(MTX_LOAD);
     const int8_t mtx_push = get_attr(MTX_PUSH);
@@ -1651,6 +1666,20 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
 }
 
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
+    // Blended vertices in this load: the registered array holding it, and this load's first index.
+    const std::vector<VertexBlend>* blends = nullptr;
+    size_t blendFirst = 0;
+    if (!sVertexBlends.empty() && vertices != nullptr) {
+        auto found = sVertexBlends.upper_bound((uintptr_t)vertices);
+        if (found != sVertexBlends.begin()) {
+            --found;
+            size_t offset = (uintptr_t)vertices - found->first;
+            if (offset % sizeof(F3DVtx) == 0 && offset / sizeof(F3DVtx) < found->second.size()) {
+                blends = &found->second;
+                blendFirst = offset / sizeof(F3DVtx);
+            }
+        }
+    }
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
         const F3DVtx_t* v = &vertices[i].v;
         const F3DVtx_tn* vn = &vertices[i].n;
@@ -1672,6 +1701,26 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                   v->ob[2] * mRsp->MP_matrix[2][2] + mRsp->MP_matrix[3][2];
         float w = v->ob[0] * mRsp->MP_matrix[0][3] + v->ob[1] * mRsp->MP_matrix[1][3] +
                   v->ob[2] * mRsp->MP_matrix[2][3] + mRsp->MP_matrix[3][3];
+
+        if (blends != nullptr && blendFirst + i < blends->size()) {
+            const VertexBlend& blend = (*blends)[blendFirst + i];
+            if (blend.weight != 0) {
+                float boneMtx[4][4];
+                float boneMP[4][4];
+                ReadMatrix((const int32_t*)SegAddr(0x0D000001 + (uintptr_t)blend.slot * 0x40), boneMtx);
+                MatrixMul(boneMP, boneMtx, mRsp->P_matrix);
+                const float t = blend.weight / 255.0f;
+                float other[4];
+                for (int k = 0; k < 4; k++) {
+                    other[k] = blend.pos[0] * boneMP[0][k] + blend.pos[1] * boneMP[1][k] +
+                               blend.pos[2] * boneMP[2][k] + boneMP[3][k];
+                }
+                x += (other[0] - x) * t;
+                y += (other[1] - y) * t;
+                z += (other[2] - z) * t;
+                w += (other[3] - w) * t;
+            }
+        }
 
         float world_pos[3] = { 0.0 };
         if (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) {
