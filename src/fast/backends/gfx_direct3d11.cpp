@@ -260,7 +260,7 @@ void GfxRenderingAPIDX11::Init() {
     ZeroMemory(&vertex_buffer_desc, sizeof(D3D11_BUFFER_DESC));
 
     vertex_buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
-    vertex_buffer_desc.ByteWidth = 256 * 32 * 3 * sizeof(float); // Same as buf_vbo size in gfx_pc
+    vertex_buffer_desc.ByteWidth = 256 * 64 * 3 * sizeof(float); // Same as mBufVbo size in the interpreter
     vertex_buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     vertex_buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     vertex_buffer_desc.MiscFlags = 0;
@@ -436,7 +436,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
 
     // Input Layout
 
-    D3D11_INPUT_ELEMENT_DESC ied[16];
+    D3D11_INPUT_ELEMENT_DESC ied[24];
     uint8_t ied_index = 0;
     ied[ied_index++] = {
         "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0
@@ -484,6 +484,18 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
         DXGI_FORMAT format = cc_features.opt_alpha ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT;
         ied[ied_index++] = { "INPUT", i, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
     }
+    const bool uses_normals = CCFeaturesUseNormals(cc_features);
+    if (uses_normals) {
+        // Same order as the interpreter writes them: normal, light directions 0/1, light colours 0/1.
+        const struct {
+            const char* name;
+            UINT index;
+        } normal_elements[] = { { "NORMAL", 0 }, { "LIGHTDIR", 0 }, { "LIGHTDIR", 1 }, { "LIGHTCOL", 0 }, { "LIGHTCOL", 1 } };
+        for (const auto& element : normal_elements) {
+            ied[ied_index++] = { element.name, element.index, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+                                 D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+        }
+    }
 
     ThrowIfFailed(mDevice->CreateInputLayout(ied, ied_index, vs->GetBufferPointer(), vs->GetBufferSize(),
                                              prg->input_layout.GetAddressOf()));
@@ -522,7 +534,8 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     prg->usedTextures[3] = cc_features.used_masks[1];
     prg->usedTextures[4] = cc_features.used_blend[0];
     prg->usedTextures[5] = cc_features.used_blend[1];
-    prg->usedTextures[SHADER_NORMAL_TEXTURE] = false;
+    prg->usesNormals = uses_normals;
+    prg->usedTextures[SHADER_NORMAL_TEXTURE] = uses_normals && cc_features.usedTextures[0];
 
     return (struct ShaderProgram*)(mShaderProgram = prg);
 }
@@ -530,6 +543,10 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
 struct ShaderProgram* GfxRenderingAPIDX11::LookupShader(uint64_t shader_id0, uint64_t shader_id1) {
     auto it = mShaderProgramPool.find(std::make_pair(shader_id0, shader_id1));
     return it == mShaderProgramPool.end() ? nullptr : (struct ShaderProgram*)&it->second;
+}
+
+bool GfxRenderingAPIDX11::ShaderUsesNormals(struct ShaderProgram* prg) {
+    return ((struct ShaderProgramD3D11*)prg)->usesNormals;
 }
 
 void GfxRenderingAPIDX11::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) {
@@ -1420,6 +1437,7 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
         { "o_alpha_threshold", cc_features.opt_alpha_threshold },
         { "o_invisible", cc_features.opt_invisible },
         { "o_grayscale", cc_features.opt_grayscale },
+        { "o_normals", CCFeaturesUseNormals(cc_features) },
         { "o_prim_depth", cc_features.opt_prim_depth },
         { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },

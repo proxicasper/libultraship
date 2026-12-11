@@ -65,6 +65,7 @@ struct ShaderProgramD3D11 {
     uint8_t numInputs;
     uint8_t numFloats;
     bool usedTextures[SHADER_MAX_TEXTURES];
+    bool usesNormals;
 };
 
 class GfxWindowBackendDXGI;
@@ -82,6 +83,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     struct ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) override;
     struct ShaderProgram* LookupShader(uint64_t shaderId0, uint64_t shaderId1) override;
     void ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) override;
+    bool ShaderUsesNormals(struct ShaderProgram* prg) override;
     void ClearShaderCache() override;
     uint32_t NewTexture() override;
     void SelectTexture(int tile, uint32_t textureId) override;

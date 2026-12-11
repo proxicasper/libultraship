@@ -128,6 +128,23 @@ struct CCFeatures {
 
 void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeatures* cc_features);
 
+// Normal mapping adds five 3-float vertex attributes (normal, two tangent-space light
+// directions, two light colours) after the colour inputs. It is used by the default shader
+// for lit-capable draws only, and only while the shader stays within 16 vertex attributes,
+// the minimum every OpenGL and Direct3D 11 driver supports.
+inline bool CCFeaturesUseNormals(const CCFeatures& cc_features) {
+    if (cc_features.shader_id != -1 || cc_features.numInputs < 1) {
+        return false;
+    }
+    int attributes = 1 + cc_features.numInputs + (cc_features.opt_fog ? 1 : 0) + (cc_features.opt_grayscale ? 1 : 0);
+    for (int i = 0; i < 2; i++) {
+        if (cc_features.usedTextures[i]) {
+            attributes += 1 + (cc_features.clamp[i][0] ? 1 : 0) + (cc_features.clamp[i][1] ? 1 : 0);
+        }
+    }
+    return attributes + 5 <= 16;
+}
+
 union Gfx;
 
 namespace Fast {

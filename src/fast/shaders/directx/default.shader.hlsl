@@ -46,6 +46,18 @@ float4 grayscale : GRAYSCALE;
         @{update_floats(3)}
     @end
 @end
+@if(o_normals)
+    // The vertex normal is only read by the vertex stage; it still takes 3 floats of the vertex.
+    @{update_floats(3)}
+    float3 lightA : LIGHTDIR0;
+    @{update_floats(3)}
+    float3 lightB : LIGHTDIR1;
+    @{update_floats(3)}
+    float3 colA : LIGHTCOL0;
+    @{update_floats(3)}
+    float3 colB : LIGHTCOL1;
+    @{update_floats(3)}
+@end
 };
 
 @if(o_textures[0]) 
@@ -62,6 +74,15 @@ float4 grayscale : GRAYSCALE;
 
 @if(o_blend[0]) Texture2D g_textureBlend0 : register(t4);
 @if(o_blend[1]) Texture2D g_textureBlend1 : register(t5);
+
+@if(o_normals)
+    @if(o_textures[0])
+        // Tangent-space normal map paired with texture 0 (a flat 1x1 map when it has none).
+        Texture2D g_textureNormal0 : register(t6);
+        SamplerState g_samplerNormal0 : register(s6);
+        static const float kNormalStrength = 1.0;
+    @end
+@end
 
 cbuffer PerFrameCB : register(b0) {
     uint noise_frame;
@@ -134,6 +155,13 @@ PSInput VSMain(
         , float3 input@{i + 1} : INPUT@{i}
     @end
 @end
+@if(o_normals)
+    , float3 normal : NORMAL
+    , float3 lightA : LIGHTDIR0
+    , float3 lightB : LIGHTDIR1
+    , float3 colA : LIGHTCOL0
+    , float3 colB : LIGHTCOL1
+@end
 ) {
     PSInput result;
     result.position = position;
@@ -166,6 +194,13 @@ PSInput VSMain(
         @else
             result.input@{i + 1} = float4(input@{i + 1}, 1.0);
         @end
+    @end
+
+    @if(o_normals)
+        result.lightA = lightA;
+        result.lightB = lightB;
+        result.colA = colA;
+        result.colB = colB;
     @end
 
     return result;
@@ -305,6 +340,20 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     texel = WRAP(texel, -0.51, 1.51);
     texel = clamp(texel, 0.0, 1.0);
     // TODO discard if alpha is 0?
+
+    @if(o_normals)
+        @if(o_textures[0])
+            // Re-light the texel with the normal map: add the difference between the bumped and
+            // the flat diffuse term of both directional lights to the vertex shade (input 1).
+            float3 bumpN = g_textureNormal0.Sample(g_samplerNormal0, tc0).rgb * 2.0 - 1.0;
+            bumpN.xy *= kNormalStrength;
+            bumpN = normalize(bumpN);
+            float3 dShade = input.colA * (max(dot(bumpN, input.lightA), 0.0) - max(input.lightA.z, 0.0))
+                          + input.colB * (max(dot(bumpN, input.lightB), 0.0) - max(input.lightB.z, 0.0));
+            float3 litShade = saturate(input.input1.rgb + dShade);
+            texel.rgb = saturate(texel.rgb * clamp(litShade / max(input.input1.rgb, float3(0.02, 0.02, 0.02)), 0.5, 2.0));
+        @end
+    @end
     @if(o_fog)
         @if(o_alpha)
             texel = float4(lerp(texel.rgb, input.fog.rgb, input.fog.a), texel.a);

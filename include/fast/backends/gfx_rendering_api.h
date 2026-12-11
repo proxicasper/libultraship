@@ -39,9 +39,9 @@ class GfxRenderingAPI {
     virtual ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) = 0;
     virtual ShaderProgram* LookupShader(uint64_t shaderId0, uint64_t shaderId1) = 0;
     virtual void ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) = 0;
-    // True when the backend's shaders accept the per-vertex normal and tangent-space light attributes
-    // and sample a normal map from texture slot SHADER_NORMAL_TEXTURE.
-    virtual bool SupportsNormalMaps() {
+    // True when this program takes the per-vertex normal and tangent-space light attributes
+    // (see CCFeaturesUseNormals) and samples a normal map from texture slot SHADER_NORMAL_TEXTURE.
+    virtual bool ShaderUsesNormals(ShaderProgram* prg) {
         return false;
     }
     virtual uint32_t NewTexture() = 0;

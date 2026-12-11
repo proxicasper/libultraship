@@ -59,6 +59,18 @@ struct Vertex {
             @{update_floats(3)}
         @end
     @end
+    @if(o_normals)
+        float3 normal [[attribute(@{get_vertex_index()})]];
+        @{update_floats(3)}
+        float3 lightA [[attribute(@{get_vertex_index()})]];
+        @{update_floats(3)}
+        float3 lightB [[attribute(@{get_vertex_index()})]];
+        @{update_floats(3)}
+        float3 colA [[attribute(@{get_vertex_index()})]];
+        @{update_floats(3)}
+        float3 colB [[attribute(@{get_vertex_index()})]];
+        @{update_floats(3)}
+    @end
 };
 
 struct ProjectedVertex {
@@ -89,6 +101,12 @@ struct ProjectedVertex {
             float3 input@{i + 1};
         @end
     @end
+    @if(o_normals)
+        float3 lightA;
+        float3 lightB;
+        float3 colA;
+        float3 colB;
+    @end
     float4 position [[position]];
 };
 
@@ -116,6 +134,12 @@ vertex ProjectedVertex vertexShader(Vertex in [[stage_in]]) {
     @end
     @for(i in 0..o_inputs)
          out.input@{i + 1} = in.input@{i + 1};
+    @end
+    @if(o_normals)
+        out.lightA = in.lightA;
+        out.lightB = in.lightB;
+        out.colA = in.colA;
+        out.colB = in.colB;
     @end
     out.position = in.position;
     return out;
@@ -181,6 +205,12 @@ fragment FragOut fragmentShader(
 @end
 @if(o_blend[1])
     , texture2d<float> uTexBlend1 [[texture(5)]]
+@end
+@if(o_normals)
+    @if(o_textures[0])
+        // Tangent-space normal map paired with texture 0 (a flat 1x1 map when it has none).
+        , texture2d<float> uTexNormal0 [[texture(6)]], sampler uTexNormal0Smplr [[sampler(6)]]
+    @end
 @end
 ) {
     @for(i in 0..2)
@@ -266,6 +296,19 @@ fragment FragOut fragmentShader(
     texel = WRAP(texel, -0.51, 1.51);
     texel = clamp(texel, 0.0, 1.0);
     // TODO discard if alpha is 0?
+
+    @if(o_normals)
+        @if(o_textures[0])
+            // Re-light the texel with the normal map: add the difference between the bumped and
+            // the flat diffuse term of both directional lights to the vertex shade (input 1).
+            float3 bumpN = uTexNormal0.sample(uTexNormal0Smplr, vTexCoordAdj0).xyz * 2.0 - 1.0;
+            bumpN = normalize(bumpN);
+            float3 dShade = in.colA * (max(dot(bumpN, in.lightA), 0.0) - max(in.lightA.z, 0.0))
+                          + in.colB * (max(dot(bumpN, in.lightB), 0.0) - max(in.lightB.z, 0.0));
+            float3 litShade = clamp(in.input1.xyz + dShade, 0.0, 1.0);
+            texel.xyz = clamp(texel.xyz * clamp(litShade / max(in.input1.xyz, float3(0.02)), 0.5, 2.0), 0.0, 1.0);
+        @end
+    @end
 
     @if(o_fog)
         @if(o_alpha)

@@ -2236,7 +2236,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     bool usedTextures[2];
 
     mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
-    const bool write_normals = mRapi->SupportsNormalMaps() && mShaderStack.empty() && numInputs >= 1;
+    const bool write_normals = mShaderStack.empty() && numInputs >= 1 && mRapi->ShaderUsesNormals(prg);
     if (write_normals && usedTextures[0]) {
         const uint32_t normalTile = effective_tile[0];
         ImportTextureNormal(normalTile, mRdp->texture_tile[normalTile].cms,

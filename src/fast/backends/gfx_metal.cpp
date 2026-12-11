@@ -84,7 +84,7 @@ bool GfxRenderingAPIMetal::MetalInit(SDL_Renderer* renderer) {
     mReadbackQueue = mDevice->newCommandQueue();
 
     for (size_t i = 0; i < kMaxVertexBufferPoolSize; i++) {
-        MTL::Buffer* new_buffer = mDevice->newBuffer(256 * 32 * 3 * sizeof(float) * 50, MTL::ResourceStorageModeShared);
+        MTL::Buffer* new_buffer = mDevice->newBuffer(256 * 64 * 3 * sizeof(float) * 50, MTL::ResourceStorageModeShared);
         mVertexBufferPool[i] = new_buffer;
     }
 
@@ -268,7 +268,8 @@ struct ShaderProgram* GfxRenderingAPIMetal::CreateAndLoadNewShader(uint64_t shad
     prg->usedTextures[3] = cc_features.used_masks[1];
     prg->usedTextures[4] = cc_features.used_blend[0];
     prg->usedTextures[5] = cc_features.used_blend[1];
-    prg->usedTextures[SHADER_NORMAL_TEXTURE] = false;
+    prg->usesNormals = CCFeaturesUseNormals(cc_features);
+    prg->usedTextures[SHADER_NORMAL_TEXTURE] = prg->usesNormals && cc_features.usedTextures[0];
     prg->numInputs = cc_features.numInputs;
     prg->numFloats = numFloats;
 
@@ -318,6 +319,10 @@ struct ShaderProgram* GfxRenderingAPIMetal::LookupShader(uint64_t shader_id0, ui
     }
 
     return it == mShaderProgramPool.end() ? nullptr : (struct ShaderProgram*)&it->second;
+}
+
+bool GfxRenderingAPIMetal::ShaderUsesNormals(struct ShaderProgram* prg) {
+    return ((struct ShaderProgramMetal*)prg)->usesNormals;
 }
 
 void GfxRenderingAPIMetal::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) {

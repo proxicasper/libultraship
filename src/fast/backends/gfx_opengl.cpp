@@ -249,7 +249,7 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
         { "o_alpha_threshold", cc_features.opt_alpha_threshold },
         { "o_invisible", cc_features.opt_invisible },
         { "o_grayscale", cc_features.opt_grayscale },
-        { "o_normals", cc_features.shader_id == -1 && cc_features.numInputs >= 1 },
+        { "o_normals", CCFeaturesUseNormals(cc_features) },
         { "o_prim_depth", cc_features.opt_prim_depth },
         { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },
@@ -349,7 +349,7 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
                                      { "o_clamp", M_ARRAY(cc_features.clamp, bool, 2, 2) },
                                      { "o_fog", cc_features.opt_fog },
                                      { "o_grayscale", cc_features.opt_grayscale },
-                                     { "o_normals", cc_features.shader_id == -1 && cc_features.numInputs >= 1 },
+                                     { "o_normals", CCFeaturesUseNormals(cc_features) },
                                      { "o_alpha", cc_features.opt_alpha },
                                      { "o_inputs", cc_features.numInputs },
                                      { "update_floats", (InvokeFunc)UpdateFloats },
@@ -493,7 +493,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
         ++cnt;
     }
 
-    if (cc_features.shader_id == -1 && cc_features.numInputs >= 1) {
+    if (CCFeaturesUseNormals(cc_features)) {
         prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aNormal");
         prg->attribSizes[cnt] = 3;
         ++cnt;
@@ -512,8 +512,8 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     prg->usedTextures[3] = cc_features.used_masks[1];
     prg->usedTextures[4] = cc_features.used_blend[0];
     prg->usedTextures[5] = cc_features.used_blend[1];
-    prg->usedTextures[SHADER_NORMAL_TEXTURE] =
-        cc_features.shader_id == -1 && cc_features.numInputs >= 1 && cc_features.usedTextures[0];
+    prg->usesNormals = CCFeaturesUseNormals(cc_features);
+    prg->usedTextures[SHADER_NORMAL_TEXTURE] = prg->usesNormals && cc_features.usedTextures[0];
     prg->numFloats = numFloats;
     prg->numAttribs = cnt;
 
@@ -565,6 +565,10 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
 struct ShaderProgram* GfxRenderingAPIOGL::LookupShader(uint64_t shader_id0, uint64_t shader_id1) {
     auto it = mShaderProgramPool.find(std::make_pair(shader_id0, shader_id1));
     return it == mShaderProgramPool.end() ? nullptr : &it->second;
+}
+
+bool GfxRenderingAPIOGL::ShaderUsesNormals(ShaderProgram* prg) {
+    return prg->usesNormals;
 }
 
 void GfxRenderingAPIOGL::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) {
