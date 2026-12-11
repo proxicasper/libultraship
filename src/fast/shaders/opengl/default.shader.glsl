@@ -49,6 +49,24 @@
         @end
     @end
 
+    @if(o_normals)
+        @{attr} vec3 aNormal;
+        @{out} vec3 vNormal;
+        @{update_floats(3)}
+        @{attr} vec3 aLightA;
+        @{out} vec3 vLightA;
+        @{update_floats(3)}
+        @{attr} vec3 aLightB;
+        @{out} vec3 vLightB;
+        @{update_floats(3)}
+        @{attr} vec3 aColA;
+        @{out} vec3 vColA;
+        @{update_floats(3)}
+        @{attr} vec3 aColB;
+        @{out} vec3 vColB;
+        @{update_floats(3)}
+    @end
+
     void main() {
         @for(i in 0..2)
             @if(o_textures[i])
@@ -72,6 +90,13 @@
         @end
         @for(i in 0..o_inputs)
             vInput@{i + 1} = aInput@{i + 1};
+        @end
+        @if(o_normals)
+            vNormal = aNormal;
+            vLightA = aLightA;
+            vLightB = aLightB;
+            vColA = aColA;
+            vColB = aColB;
         @end
         gl_Position = aVtxPos;
         @if(opengles)
@@ -109,8 +134,26 @@
         @end
     @end
 
+    @if(o_normals)
+        @{attr} vec3 vNormal;
+        const bool kBumpTest = false;
+        const bool kFlipGreen = false;
+        const bool kNormalDebug = false;
+        const bool kLightDebug = false;
+        @{attr} vec3 vLightA;
+        @{attr} vec3 vLightB;
+        @{attr} vec3 vColA;
+        @{attr} vec3 vColB;
+    @end
+
     @if(o_textures[0]) uniform sampler2D uTex0;
     @if(o_textures[1]) uniform sampler2D uTex1;
+    @if(o_normals)
+        @if(o_textures[0])
+            uniform sampler2D uTexNormal0;
+            uniform float uNormalStrength;
+        @end
+    @end
 
     @if(o_masks[0]) uniform sampler2D uTexMask0;
     @if(o_masks[1]) uniform sampler2D uTexMask1;
@@ -252,6 +295,28 @@
         texel = WRAP(texel, -0.51, 1.51);
         texel = clamp(texel, 0.0, 1.0);
         // TODO discard if alpha is 0?
+
+        @if(o_normals)
+            @if(o_textures[0])
+                vec3 bumpN;
+                if (kBumpTest) {
+                    float bu = vTexCoord0.x * 25.13274;
+                    float bv = vTexCoord0.y * 25.13274;
+                    bumpN = normalize(vec3(-cos(bu) * sin(bv) * 0.8, -sin(bu) * cos(bv) * 0.8, 1.0));
+                } else {
+                    bumpN = texture(uTexNormal0, vTexCoordAdj0).rgb * 2.0 - 1.0;
+                    if (kFlipGreen) bumpN.y = -bumpN.y;
+                    bumpN.xy *= uNormalStrength;
+                    bumpN = normalize(bumpN);
+                }
+                vec3 litShade = vInput1.rgb;
+                vec3 dShade = vColA * (max(dot(bumpN, vLightA), 0.0) - max(vLightA.z, 0.0))
+                            + vColB * (max(dot(bumpN, vLightB), 0.0) - max(vLightB.z, 0.0));
+                litShade = clamp(vInput1.rgb + dShade, 0.0, 1.0);
+                texel.rgb = clamp(texel.rgb * clamp(litShade / max(vInput1.rgb, vec3(0.02)), 0.5, 2.0), 0.0, 1.0);
+            @end
+        @end
+
         @if(o_fog)
             @if(o_alpha)
                 texel = vec4(mix(texel.rgb, vFog.rgb, vFog.a), texel.a);
@@ -272,6 +337,15 @@
             float intensity = (texel.r + texel.g + texel.b) / 3.0;
             vec3 new_texel = vGrayscaleColor.rgb * intensity;
             texel.rgb = mix(texel.rgb, new_texel, vGrayscaleColor.a);
+        @end
+
+        @if(o_normals)
+            if (kNormalDebug && dot(vNormal, vNormal) > 0.0001) {
+                texel.rgb = normalize(vNormal) * 0.5 + 0.5;
+            }
+            if (kLightDebug && dot(vColA, vColA) > 0.0001) {
+                texel.rgb = normalize(vLightA) * 0.5 + 0.5;
+            }
         @end
 
         @if(o_alpha)

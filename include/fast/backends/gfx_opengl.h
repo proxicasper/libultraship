@@ -30,8 +30,8 @@ struct ShaderProgram {
     uint8_t numInputs;
     bool usedTextures[SHADER_MAX_TEXTURES];
     uint8_t numFloats;
-    GLint attribLocations[16];
-    uint8_t attribSizes[16];
+    GLint attribLocations[24];
+    uint8_t attribSizes[24];
     uint8_t numAttribs;
     GLint frameCountLocation;
     GLint noiseScaleLocation;
@@ -67,6 +67,9 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) override;
     ShaderProgram* LookupShader(uint64_t shaderId0, uint64_t shaderId1) override;
     void ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) override;
+    bool SupportsNormalMaps() override {
+        return true;
+    }
     void ClearShaderCache() override;
     uint32_t NewTexture() override;
     void SelectTexture(int tile, uint32_t textureId) override;

@@ -116,7 +116,7 @@ constexpr size_t MAX_TRI_BUFFER = 256;
 Interpreter::Interpreter() {
     mRsp = new RSP();
     mRdp = new RDP();
-    mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3)];
+    mBufVbo = new float[MAX_TRI_BUFFER * (64 * 3)];
 }
 
 Interpreter::~Interpreter() {
@@ -481,6 +481,7 @@ void Interpreter::TextureCacheClear() {
     mTextureCache.map.clear();
     mTextureCache.lru.clear();
     mResolvedResourceCache.clear();
+    mNormalMapResources.clear();
     // Pre-allocate buckets so the map never rehashes during normal operation.
     // Rehashing invalidates all iterators, including those stored in LRU entries.
     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
@@ -1451,6 +1452,78 @@ void Interpreter::ImportTextureMask(int i, int tile) {
     mRapi->UploadTexture(mTexUploadBuffer, width, height);
 }
 
+void Interpreter::ImportTextureNormal(int tile, uint32_t cms, uint32_t cmt) {
+    static const uint8_t flatNormal[] = { 128, 128, 255, 255 };
+    const uint32_t tmemIndex = mRdp->texture_tile[tile].tmem_index;
+    const RawTexMetadata& metadata = mRdp->loaded_texture[tmemIndex].raw_tex_metadata;
+    std::shared_ptr<Fast::Texture> normalMap;
+
+    if (metadata.resource != nullptr) {
+        std::string normalPath(GetBaseTexturePath(metadata.resource->GetInitData()->Path));
+        normalPath += "_nrm";
+
+        auto cachedResource = mNormalMapResources.find(normalPath);
+        if (cachedResource != mNormalMapResources.end()) {
+            normalMap = cachedResource->second;
+        } else {
+            auto resource = Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(normalPath);
+            if (resource != nullptr) {
+                normalMap = std::dynamic_pointer_cast<Fast::Texture>(resource);
+                if (normalMap != nullptr) {
+                    mNormalMapResources.emplace(std::move(normalPath), normalMap);
+                } else {
+                    SPDLOG_ERROR("Normal map resource {} is not a texture", normalPath);
+                }
+            }
+        }
+    }
+
+    const uint8_t* imageData = flatNormal;
+    uint32_t width = 1;
+    uint32_t height = 1;
+    uint32_t imageDataSize = sizeof(flatNormal);
+
+    if (normalMap != nullptr) {
+        const size_t requiredSize = static_cast<size_t>(normalMap->Width) * normalMap->Height * 4;
+        const bool validImage =
+            normalMap->Type == Fast::TextureType::RGBA32bpp && normalMap->ImageData != nullptr &&
+            normalMap->Width > 0 && normalMap->Height > 0 && normalMap->ImageDataSize >= requiredSize;
+        if (validImage) {
+            imageData = normalMap->ImageData;
+            width = normalMap->Width;
+            height = normalMap->Height;
+            imageDataSize = normalMap->ImageDataSize;
+        } else {
+            SPDLOG_ERROR("Normal map resource has invalid RGBA32 image data");
+        }
+    }
+
+    TextureCacheKey key = { imageData, {}, 0, 0, 0, imageDataSize };
+    auto cachedTexture = mTextureCache.map.find(key);
+    TextureCacheNode* currentTexture = mRenderingState.mTextures[SHADER_NORMAL_TEXTURE];
+    const bool isCurrentTexture = cachedTexture != mTextureCache.map.end() && currentTexture == &*cachedTexture;
+    const bool samplerChanged = isCurrentTexture &&
+                                (!currentTexture->second.linear_filter || currentTexture->second.cms != cms ||
+                                 currentTexture->second.cmt != cmt);
+
+    if (!isCurrentTexture || samplerChanged) {
+        Flush();
+    }
+
+    if (!TextureCacheLookup(SHADER_NORMAL_TEXTURE, key)) {
+        mRapi->UploadTexture(imageData, width, height);
+    }
+
+    TextureCacheNode* boundTexture = mRenderingState.mTextures[SHADER_NORMAL_TEXTURE];
+    if (boundTexture->second.linear_filter != true || boundTexture->second.cms != cms ||
+        boundTexture->second.cmt != cmt) {
+        mRapi->SetSamplerParameters(SHADER_NORMAL_TEXTURE, true, cms, cmt);
+        boundTexture->second.linear_filter = true;
+        boundTexture->second.cms = cms;
+        boundTexture->second.cmt = cmt;
+    }
+}
+
 void Interpreter::NormalizeVector(float v[3]) {
     float s = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     v[0] /= s;
@@ -1582,6 +1655,10 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         const F3DVtx_t* v = &vertices[i].v;
         const F3DVtx_tn* vn = &vertices[i].n;
         struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
+        d->nx = d->ny = d->nz = 0.0f;
+        d->pos[0] = d->pos[1] = d->pos[2] = 0.0f;
+        memset(d->ldir, 0, sizeof(d->ldir));
+        memset(d->lcol, 0, sizeof(d->lcol));
 
         if (v == nullptr) {
             return;
@@ -1677,6 +1754,21 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                 }
             }
 
+            d->nx = vn->n[0] / 127.0f;
+            d->ny = vn->n[1] / 127.0f;
+            d->nz = vn->n[2] / 127.0f;
+            d->pos[0] = v->ob[0];
+            d->pos[1] = v->ob[1];
+            d->pos[2] = v->ob[2];
+            for (int li = 0; li < 2 && li < mRsp->current_num_lights - 1; li++) {
+                if ((mRsp->geometry_mode & G_LIGHTING_POSITIONAL) && (mRsp->current_lights[li].p.unk3 != 0)) {
+                    continue;
+                }
+                for (int c = 0; c < 3; c++) {
+                    d->ldir[li][c] = mRsp->current_lights_coeffs[li][c];
+                    d->lcol[li][c] = mRsp->current_lights[li].l.col[c] / 255.0f;
+                }
+            }
             d->color.r = r > 255 ? 255 : r;
             d->color.g = g > 255 ? 255 : g;
             d->color.b = b > 255 ? 255 : b;
@@ -1774,6 +1866,63 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     LoadedVertex* v = &mRsp->loaded_vertices[vtx_idx];
     v->u = s;
     v->v = t;
+}
+
+// Light directions in each vertex's tangent space (T along +u, B along +v of the diffuse UVs).
+// out[i] = [L0.xyz, L1.xyz, colour0.rgb, colour1.rgb]. The caller zero-fills it; it stays zero (no effect)
+// when the triangle has no usable UV mapping or the vertex is not lit.
+static void ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]) {
+    float e1[3], e2[3];
+    for (int k = 0; k < 3; k++) {
+        e1[k] = v[1]->pos[k] - v[0]->pos[k];
+        e2[k] = v[2]->pos[k] - v[0]->pos[k];
+    }
+    float du1 = (v[1]->u - v[0]->u) / 32.0f, dv1 = (v[1]->v - v[0]->v) / 32.0f;
+    float du2 = (v[2]->u - v[0]->u) / 32.0f, dv2 = (v[2]->v - v[0]->v) / 32.0f;
+    float det = du1 * dv2 - du2 * dv1;
+    if (fabsf(det) < 1e-6f) {
+        return;
+    }
+    float r = 1.0f / det;
+    float T[3], B[3];
+    for (int k = 0; k < 3; k++) {
+        T[k] = (e1[k] * dv2 - e2[k] * dv1) * r;
+        B[k] = (e2[k] * du1 - e1[k] * du2) * r;
+    }
+    for (int i = 0; i < 3; i++) {
+        float N[3] = { v[i]->nx, v[i]->ny, v[i]->nz };
+        float nlen = sqrtf(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]);
+        if (nlen < 0.01f) {
+            continue;
+        }
+        for (int k = 0; k < 3; k++) {
+            N[k] /= nlen;
+        }
+        float dnt = N[0] * T[0] + N[1] * T[1] + N[2] * T[2];
+        float Tp[3] = { T[0] - N[0] * dnt, T[1] - N[1] * dnt, T[2] - N[2] * dnt };
+        float tlen = sqrtf(Tp[0] * Tp[0] + Tp[1] * Tp[1] + Tp[2] * Tp[2]);
+        if (tlen < 1e-6f) {
+            continue;
+        }
+        for (int k = 0; k < 3; k++) {
+            Tp[k] /= tlen;
+        }
+        float Bp[3] = { N[1] * Tp[2] - N[2] * Tp[1], N[2] * Tp[0] - N[0] * Tp[2], N[0] * Tp[1] - N[1] * Tp[0] };
+        if (Bp[0] * B[0] + Bp[1] * B[1] + Bp[2] * B[2] < 0.0f) {
+            Bp[0] = -Bp[0];
+            Bp[1] = -Bp[1];
+            Bp[2] = -Bp[2];
+        }
+        for (int li = 0; li < 2; li++) {
+            const float* L = v[i]->ldir[li];
+            out[i][li * 3 + 0] = L[0] * Tp[0] + L[1] * Tp[1] + L[2] * Tp[2];
+            out[i][li * 3 + 1] = L[0] * Bp[0] + L[1] * Bp[1] + L[2] * Bp[2];
+            out[i][li * 3 + 2] = L[0] * N[0] + L[1] * N[1] + L[2] * N[2];
+            for (int c = 0; c < 3; c++) {
+                out[i][6 + li * 3 + c] = v[i]->lcol[li][c];
+            }
+        }
+    }
 }
 
 void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
@@ -2087,8 +2236,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     bool usedTextures[2];
 
     mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
+    const bool write_normals = mRapi->SupportsNormalMaps() && mShaderStack.empty() && numInputs >= 1;
+    if (write_normals && usedTextures[0]) {
+        const uint32_t normalTile = effective_tile[0];
+        ImportTextureNormal(normalTile, mRdp->texture_tile[normalTile].cms,
+                            mRdp->texture_tile[normalTile].cmt);
+    }
 
     struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
+
+    float ts_lights[3][12] = {};
+    if (write_normals && !is_rect) {
+        ComputeTangentSpaceLights(v_arr, ts_lights);
+    }
 
     for (int i = 0; i < 3; i++) {
         float z = v_arr[i]->z, w = v_arr[i]->w;
@@ -2260,6 +2420,15 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                         mBufVbo[mBufVboLen++] = color->a / 255.0f;
                     }
                 }
+            }
+        }
+
+        if (write_normals) {
+            mBufVbo[mBufVboLen++] = is_rect ? 0.0f : v_arr[i]->nx;
+            mBufVbo[mBufVboLen++] = is_rect ? 0.0f : v_arr[i]->ny;
+            mBufVbo[mBufVboLen++] = is_rect ? 0.0f : v_arr[i]->nz;
+            for (int k = 0; k < 12; k++) {
+                mBufVbo[mBufVboLen++] = ts_lights[i][k];
             }
         }
 

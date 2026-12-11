@@ -268,6 +268,7 @@ struct ShaderProgram* GfxRenderingAPIMetal::CreateAndLoadNewShader(uint64_t shad
     prg->usedTextures[3] = cc_features.used_masks[1];
     prg->usedTextures[4] = cc_features.used_blend[0];
     prg->usedTextures[5] = cc_features.used_blend[1];
+    prg->usedTextures[SHADER_NORMAL_TEXTURE] = false;
     prg->numInputs = cc_features.numInputs;
     prg->numFloats = numFloats;
 
@@ -525,7 +526,7 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
             }
         }
 
-        if (mCurrentFilterMode == FILTER_THREE_POINT) {
+        if (mCurrentFilterMode == FILTER_THREE_POINT && i < SHADER_NORMAL_TEXTURE) {
             mDrawUniforms.textureFiltering[i] = mTextures[mCurrentTextureIds[i]].filtering;
             mDrawUniforms.textureFiltering[i] = mTextures[mCurrentTextureIds[i]].filtering;
             textures_changed = true;

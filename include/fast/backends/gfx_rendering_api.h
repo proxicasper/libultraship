@@ -39,6 +39,11 @@ class GfxRenderingAPI {
     virtual ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) = 0;
     virtual ShaderProgram* LookupShader(uint64_t shaderId0, uint64_t shaderId1) = 0;
     virtual void ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) = 0;
+    // True when the backend's shaders accept the per-vertex normal and tangent-space light attributes
+    // and sample a normal map from texture slot SHADER_NORMAL_TEXTURE.
+    virtual bool SupportsNormalMaps() {
+        return false;
+    }
     virtual uint32_t NewTexture() = 0;
     virtual void SelectTexture(int tile, uint32_t textureId) = 0;
     virtual void UploadTexture(const uint8_t* rgba32Buf, uint32_t width, uint32_t height) = 0;

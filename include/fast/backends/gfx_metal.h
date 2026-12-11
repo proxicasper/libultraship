@@ -118,7 +118,7 @@ struct FrameUniforms {
 };
 
 struct DrawUniforms {
-    simd::int1 textureFiltering[SHADER_MAX_TEXTURES];
+    simd::int1 textureFiltering[SHADER_NORMAL_TEXTURE]; // must match the Metal shader; normal maps are OpenGL-only
     simd::float1 prim_depth;
 };
 
