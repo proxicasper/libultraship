@@ -4,8 +4,10 @@
 #if defined(ENABLE_OPENGL) && !defined(USE_OPENGLES)
 
 #include <stdio.h>
+#include <string>
 #include "fast/backends/gfx_opengl.h"
 #include "fast/backends/postfx_passes.h"
+#include "fast/backends/postfx_shader.h"
 
 namespace Fast {
 namespace {
@@ -25,10 +27,8 @@ void main() {
 }
 )GLSL";
 
-// The parameters in P and the textures are described in postfx_passes.h. The Direct3D 11 version of
-// this shader is in gfx_direct3d11_postfx.cpp: keep them the same.
-// The string is in two parts because Microsoft's compiler limits how long one can be.
-const char* kPostFxFs = POSTFX_GLSL_VERSION R"GLSL(
+// In front of the shared shader (postfx_shader.h). One program runs every pass.
+const char* kPostFxFsHead = POSTFX_GLSL_VERSION R"GLSL(
 in vec2 vUv;
 out vec4 oColor;
 uniform vec4 P[24];
@@ -39,374 +39,23 @@ uniform sampler2D uTex3;
 uniform sampler2D uTex4;
 uniform sampler2D uTex5;
 uniform sampler2D uTex6;
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define lerp mix
+#define frac fract
+#define atan2(y, x) atan(y, x)
+#define saturate(x) clamp(x, 0.0, 1.0)
+#define TEX(t, uv) texture(t, uv)
+#define DEPTH(uv) texture(uTex4, uv).r
+#define PASS int(P[1].w + 0.5)
+#define FX_LOOP
+#define FX_BRANCH
+)GLSL";
 
-vec3 rgb2hsv(vec3 c) {
-    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
-    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
-    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
-    float d = q.x - min(q.w, q.y);
-    float e = 1.0e-10;
-    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
-}
-
-vec3 hsv2rgb(vec3 c) {
-    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
-    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
-    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
-}
-
-float linearDepth(float d) {
-    float zNear = P[2].z, zFar = P[2].w;
-    return zNear * zFar / (zFar - clamp(d, 0.0, 1.0) * (zFar - zNear));
-}
-
-vec3 box4(vec2 uv) {
-    vec2 t = P[0].xy;
-    vec3 c = texture(uTex0, uv + t * vec2(-0.5, -0.5)).rgb;
-    c += texture(uTex0, uv + t * vec2(0.5, -0.5)).rgb;
-    c += texture(uTex0, uv + t * vec2(-0.5, 0.5)).rgb;
-    c += texture(uTex0, uv + t * vec2(0.5, 0.5)).rgb;
-    return c * 0.25;
-}
-
-// Horizon-style ambient occlusion from the depth buffer, in inverse-depth space so
-// silhouettes don't darken the background behind them.
-float ambientOcclusion(vec2 uv, vec2 fragCoord) {
-    float d0 = texture(uTex4, uv).r;
-    if (d0 >= 0.9999) {
-        return 0.0;
-    }
-    float radius = P[2].y;
-    float z0 = linearDepth(d0);
-    vec2 size = vec2(textureSize(uTex4, 0));
-    vec2 px = 1.0 / size;
-    float rpx = clamp(radius * 0.866 * size.y / z0, 2.0, 40.0);
-    float a0 = 6.2831853 * fract(52.9829189 * fract(dot(fragCoord, vec2(0.06711056, 0.00583715))));
-    float iz0 = 1.0 / z0;
-    float izR = 1.0 / linearDepth(texture(uTex4, uv + vec2(px.x, 0.0)).r);
-    float izL = 1.0 / linearDepth(texture(uTex4, uv - vec2(px.x, 0.0)).r);
-    float izU = 1.0 / linearDepth(texture(uTex4, uv + vec2(0.0, px.y)).r);
-    float izD = 1.0 / linearDepth(texture(uTex4, uv - vec2(0.0, px.y)).r);
-    float gx = (abs(izR - iz0) < abs(iz0 - izL)) ? (izR - iz0) : (iz0 - izL);
-    float gy = (abs(izU - iz0) < abs(iz0 - izD)) ? (izU - iz0) : (iz0 - izD);
-    float occ = 0.0;
-    for (int i = 0; i < 12; i++) {
-        float t = (float(i) + 0.5) / 12.0;
-        float a = a0 + float(i) * 2.39996323;
-        vec2 off = vec2(cos(a), sin(a)) * (rpx * sqrt(t));
-        float izP = max(iz0 + gx * off.x + gy * off.y, 1.0e-6);
-        float iz1 = 1.0 / linearDepth(texture(uTex4, uv + off * px).r);
-        float dz = 1.0 / izP - 1.0 / iz1;
-        occ += step(0.04 * iz0, iz1 - izP) * (1.0 - smoothstep(radius, radius * 2.5, dz));
-    }
-    return occ / 12.0;
-}
-
-// Procedural sky, drawn in place of the game's: a horizon-to-zenith gradient in the colours
-// of the time of day, with clouds on a flat layer overhead that stay fixed as the camera turns.
-float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-float valueNoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-               f.y);
-}
-
-float fbm(vec2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 5; i++) {
-        v += a * valueNoise(p);
-        p = p * 2.03 + vec2(17.0, 9.0);
-        a *= 0.5;
-    }
-    return v;
-}
-
-// View direction (game space, +Y up) through a screen position. Row 0 is the top of the screen.
-vec3 viewDirection(vec2 uv) {
-    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return normalize(P[13].xyz + ndc.x * P[14].xyz + ndc.y * P[15].xyz);
-}
-
-vec3 hash33(vec3 p) {
-    return fract(sin(vec3(dot(p, vec3(127.1, 311.7, 74.7)), dot(p, vec3(269.5, 183.3, 246.1)),
-                          dot(p, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
-}
-
-// One layer of stars: at most one per cell of a grid around the sky, checked over the 8 cells
-// nearest the view direction so none are cut off at cell edges.
-float starLayer(vec3 d, float cells, float density, float radius) {
-    vec3 p = d * cells;
-    vec3 base = floor(p - 0.5);
-    float light = 0.0;
-    for (int i = 0; i < 8; i++) {
-        vec3 cell = base + vec3(float(i & 1), float((i >> 1) & 1), float((i >> 2) & 1));
-        vec3 h = hash33(cell);
-        if (h.x > density) {
-            continue;
-        }
-        vec3 star = normalize(cell + 0.2 + 0.6 * hash33(cell + 17.0));
-        float ang = length(d - star);
-        // Mostly faint stars, a few bright ones.
-        float bright = 0.25 + 0.75 * h.y * h.y * h.y;
-        float twinkle = 0.85 + 0.15 * sin(P[12].w * (1.5 + 3.0 * h.z) + h.y * 40.0);
-        // The glow ends well inside the searched cells, so it is never cut off at a cell edge.
-        float haloEnd = min(radius * 3.0, 0.4 / cells);
-        float halo = 1.0 - smoothstep(0.0, haloEnd, ang);
-        light += bright * twinkle * (1.0 - smoothstep(radius * 0.4, radius, ang) + 0.2 * halo * halo);
-    }
-    return light;
-}
-
-vec3 drawSky(vec3 d) {
-    float e = clamp(d.y, 0.0, 1.0);
-    vec3 col = mix(P[12].rgb, P[11].rgb, pow(e, 0.6));
-    // Stars at night, fewer and fainter toward the horizon.
-    float starsVis = P[16].w * smoothstep(0.0, 0.30, d.y);
-    if (starsVis > 0.0) {
-        float stars = starLayer(d, 45.0, 0.008, 0.0026) + 0.5 * starLayer(d, 110.0, 0.002, 0.0016);
-        col += vec3(1.0, 0.97, 0.94) * min(stars, 1.0) * 0.6 * starsVis;
-    }
-    // Sun, always the brightest thing in the sky: a blown-out white centre with a yellow-white
-    // edge, a strong halo and a lens starburst (rays fixed to the screen), warmer while it is low.
-    // It is drawn first, behind the clouds: it is in space and the clouds are not.
-    float sunVis = P[17].w;
-    float sunGlow = 0.0;
-    float sunDisk = 0.0;
-    vec3 glowC = vec3(1.0);
-    if (sunVis > 0.0) {
-        vec3 sd = normalize(P[17].xyz);
-        float ang = acos(clamp(dot(d, sd), -1.0, 1.0));
-        float low = 1.0 - smoothstep(0.03, 0.40, sd.y);
-        const float radius = 0.07;
-        // Yellow-white just outside the disk, paler further out; warmer while the sun is low.
-        vec3 nearC = mix(vec3(1.00, 0.93, 0.76), vec3(1.00, 0.78, 0.45), low);
-        vec3 farC = mix(vec3(1.00, 0.97, 0.90), vec3(1.00, 0.82, 0.56), low);
-        glowC = mix(nearC, farC, smoothstep(radius, radius * 4.0, ang));
-        // Starburst: the angle around the sun on screen.
-        vec3 off = d - sd * dot(d, sd);
-        float phi = atan(dot(off, normalize(P[15].xyz)), dot(off, normalize(P[14].xyz)));
-        float rays = pow(abs(cos(phi * 4.0)), 24.0) * exp(-ang / 0.20)
-                   + 0.5 * pow(abs(cos(phi * 4.0 + 0.3927)), 36.0) * exp(-ang / 0.10);
-        sunGlow = 1.10 * exp(-ang / 0.09) + 0.45 * exp(-ang / 0.20) + 0.20 * exp(-ang / 0.50) + 0.7 * rays;
-        col = 1.0 - (1.0 - col) * (1.0 - clamp(glowC * sunGlow * sunVis, 0.0, 1.0));
-        sunDisk = (1.0 - smoothstep(radius * 0.4, radius, ang)) * sunVis;
-        col = mix(col, vec3(1.0), sunDisk);
-        // The diffuse light that comes through cloud: a soft patch without the rays.
-        sunGlow = (0.9 * exp(-ang / 0.12) + 0.35 * exp(-ang / 0.30)) * sunVis;
-    }
-    float cover = P[13].w;
-    if (cover > 0.001 && d.y > 0.0) {
-        vec2 q = d.xz / (d.y + 0.08) * 1.2 + vec2(0.020, 0.008) * P[12].w;
-        float n = fbm(q);
-        float dens = smoothstep(1.0 - cover, 1.25 - cover, n) * smoothstep(0.0, 0.12, d.y);
-        float shade = 0.80 + 0.20 * smoothstep(0.35, 0.85, fbm(q * 1.7 + 3.1));
-        vec3 cloud = P[16].rgb * shade;
-        // Clouds in front of the sun light up: its glow shows through as a bright patch and the
-        // disk stays faintly visible, dimmer the thicker the cloud.
-        cloud = 1.0 - (1.0 - cloud) * (1.0 - clamp(glowC * sunGlow * 0.55, 0.0, 1.0));
-        cloud = mix(cloud, vec3(1.0), sunDisk * 0.35);
-        col = mix(col, cloud, dens * 0.9);
-    }
-    return col;
-}
-
-)GLSL" R"GLSL(vec3 grade(vec3 c, vec2 uv, float hud) {
-    float keep = 1.0 - hud;
-    float lum0 = dot(c, vec3(0.299, 0.587, 0.114));
-    c *= 1.0 + P[4].w * smoothstep(0.45, 0.95, lum0) * keep;
-    // Time of day: warm highlights around dusk and dawn, purple shadows at night.
-    float golden = P[6].x * keep;
-    float gl0 = dot(c, vec3(0.299, 0.587, 0.114));
-    c *= mix(vec3(1.0), vec3(1.10, 0.97, 0.80), smoothstep(0.35, 0.90, gl0) * golden);
-    c *= mix(vec3(1.0), vec3(0.95, 0.98, 1.04), (1.0 - smoothstep(0.05, 0.35, gl0)) * golden * 0.5);
-    float night = P[3].w * keep;
-    float nl = dot(c, vec3(0.299, 0.587, 0.114));
-    vec3 purpleShadow = c * vec3(1.12, 0.90, 1.35) + vec3(0.015, 0.004, 0.040);
-    c = mix(c, purpleShadow, (1.0 - smoothstep(0.05, 0.50, nl)) * night);
-    // Saturation, warmth, vignette.
-    float lum = dot(c, vec3(0.299, 0.587, 0.114));
-    c = mix(vec3(lum), c, mix(1.0, P[4].x, keep));
-    float warm = P[4].y * keep;
-    c *= vec3(1.0 + warm, 1.0 + warm * 0.4, 1.0 - warm * 0.6);
-    vec2 q = uv - 0.5;
-    c *= 1.0 - P[4].z * dot(q, q) * 2.0 * keep;
-    // Per-hue tweaks.
-    float sel = P[5].x * keep;
-    vec3 hsv = rgb2hsv(clamp(c, 0.0, 1.0));
-    float hue = hsv.x;
-    float sw = smoothstep(0.05, 0.20, hsv.y) * smoothstep(0.08, 0.25, hsv.z);
-    float yw = (smoothstep(0.09, 0.14, hue) - smoothstep(0.22, 0.30, hue)) * sw;
-    float gw = (smoothstep(0.22, 0.30, hue) - smoothstep(0.42, 0.50, hue)) * sw;
-    hue += (-P[5].y * yw + 0.02 * gw) * sel;
-    hsv.y *= 1.0 - (P[5].z * yw + 0.12 * gw) * sel;
-    // Cleaner yellow shadows: a little more saturation and lift, nudged back to yellow.
-    float ys = (smoothstep(0.09, 0.14, hsv.x) - smoothstep(0.22, 0.30, hsv.x)) * smoothstep(0.10, 0.30, hsv.y);
-    float sh = 1.0 - smoothstep(0.12, 0.50, hsv.z);
-    hue += 0.008 * ys * sh * sel;
-    hsv.y *= 1.0 + 0.30 * ys * sh * sel;
-    hsv.z *= 1.0 + 0.15 * ys * sh * sel;
-    float rw = (1.0 - smoothstep(0.02, 0.06, hsv.x)) + smoothstep(0.94, 0.98, hsv.x);
-    rw *= smoothstep(0.20, 0.40, hsv.y) * smoothstep(0.10, 0.30, hsv.z);
-    hsv.y *= 1.0 + P[5].w * rw * sel;
-    hsv.y = min(hsv.y, 1.0);
-    hsv.z = min(hsv.z, 1.0);
-    hsv.x = fract(hue);
-    return hsv2rgb(hsv);
-}
-
-// Colour mixer band value: band i (0..7) of the 8 values starting at P[base].
-float mixerBand(int base, int i) {
-    return P[base + i / 4][i - (i / 4) * 4];
-}
-
-// Lightroom-style colour mixer. Each pixel's hue falls between two of the 8 band centres
-// (red 0, orange 30, yellow 60, green 120, aqua 180, blue 240, purple 270, magenta 300 degrees)
-// and takes their settings blended by how close it is. Greys are left alone.
-vec3 colourMixer(vec3 c) {
-    vec3 hsv = rgb2hsv(max(c, vec3(0.0)));
-    float centres[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0, 360.0);
-    float h = hsv.x * 360.0;
-    int i = 0;
-    for (int k = 0; k < 8; k++) {
-        if (h >= centres[k]) {
-            i = k;
-        }
-    }
-    int j = i == 7 ? 0 : i + 1;
-    float span = centres[i + 1] - centres[i];
-    float t = smoothstep(0.0, 1.0, (h - centres[i]) / span);
-    float hueAmt = mix(mixerBand(18, i), mixerBand(18, j), t);
-    float satAmt = mix(mixerBand(20, i), mixerBand(20, j), t);
-    float lumAmt = mix(mixerBand(22, i), mixerBand(22, j), t);
-    // Colourful pixels get the full change; near-greys barely any.
-    float colourful = smoothstep(0.02, 0.25, hsv.y);
-    // Hue: up to half the way to the neighbouring band (about 15-30 degrees).
-    hsv.x = fract(hsv.x + hueAmt * 0.5 * span / 360.0 * colourful + 1.0);
-    hsv.y = clamp(hsv.y * (1.0 + satAmt * colourful), 0.0, 1.0);
-    hsv.z = max(hsv.z * (1.0 + 0.5 * lumAmt * colourful), 0.0);
-    return hsv2rgb(hsv);
-}
-
-// Lightroom-style basic adjustments on the finished image.
-vec3 adjust(vec3 c, float hud) {
-    float keep = 1.0 - hud;
-    vec3 orig = c;
-    c *= exp2(P[8].x);
-    float temp = P[9].z, tint = P[9].w;
-    c *= vec3(1.0 + 0.20 * temp, 1.0, 1.0 - 0.20 * temp);
-    c *= vec3(1.0 + 0.10 * tint, 1.0 - 0.15 * tint, 1.0 + 0.10 * tint);
-    c = (c - 0.5) * (1.0 + 0.6 * P[8].y) + 0.5;
-    float l = max(dot(c, vec3(0.299, 0.587, 0.114)), 1.0e-4);
-    float lift = 0.25 * P[8].w * (1.0 - smoothstep(0.0, 0.5, l))
-               + 0.25 * P[8].z * smoothstep(0.5, 1.0, l)
-               + 0.15 * P[9].x * smoothstep(0.7, 1.0, l)
-               + 0.10 * P[9].y * (1.0 - smoothstep(0.0, 0.25, l));
-    c *= max(l + lift, 0.0) / l;
-    float lum = dot(c, vec3(0.299, 0.587, 0.114));
-    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-    c = mix(vec3(lum), c, 1.0 + P[10].x * (1.0 - clamp(sat, 0.0, 1.0)));
-    c = mix(vec3(lum), c, 1.0 + P[10].y);
-    c = colourMixer(c);
-    return mix(orig, c, keep);
-}
-
+const char* kPostFxFsTail = R"GLSL(
 void main() {
-    float pass = P[1].w;
-    if (pass < 0.5) {
-        // 0: bright pass, full size -> half size
-        vec3 c = box4(vUv);
-        float l = dot(c, vec3(0.299, 0.587, 0.114));
-        oColor = vec4(c * smoothstep(P[1].y, P[1].y + 0.30, l), 1.0);
-    } else if (pass < 1.5) {
-        // 1: separable 9-tap gaussian (linear sampling)
-        vec2 d = P[0].zw * P[0].xy;
-        vec3 c = texture(uTex0, vUv).rgb * 0.2270270270;
-        c += texture(uTex0, vUv + d * 1.3846153846).rgb * 0.3162162162;
-        c += texture(uTex0, vUv - d * 1.3846153846).rgb * 0.3162162162;
-        c += texture(uTex0, vUv + d * 3.2307692308).rgb * 0.0702702703;
-        c += texture(uTex0, vUv - d * 3.2307692308).rgb * 0.0702702703;
-        oColor = vec4(c, 1.0);
-    } else if (pass < 2.5) {
-        // 2: plain downsample
-        oColor = vec4(box4(vUv), 1.0);
-    } else if (pass < 3.5) {
-        // 3: ambient occlusion term
-        oColor = vec4(vec3(clamp(ambientOcclusion(vUv, gl_FragCoord.xy) * 2.0, 0.0, 1.0)), 1.0);
-    } else if (pass < 4.5) {
-        // 4: depth-aware blur of the AO term
-        vec2 dd = P[0].zw * P[0].xy;
-        float zc = linearDepth(texture(uTex4, vUv).r);
-        float sumV = 0.0;
-        float sumW = 0.0;
-        for (int i = -4; i <= 4; i++) {
-            vec2 uvs = vUv + dd * float(i);
-            float zs = linearDepth(texture(uTex4, uvs).r);
-            float w = exp(-float(i * i) * 0.12) * exp(-abs(zs - zc) / (0.03 * zc + 1.0));
-            sumV += texture(uTex0, uvs).r * w;
-            sumW += w;
-        }
-        oColor = vec4(vec3(sumV / max(sumW, 0.0001)), 1.0);
-    } else {
-        // 5: composite
-        vec3 src = texture(uTex0, vUv).rgb;
-        float hud = 0.0;
-        if (P[6].z > 0.5) {
-            vec3 d = abs(src - texture(uTex3, vUv).rgb);
-            hud = step(0.012, max(d.r, max(d.g, d.b)));
-        }
-        float keep = 1.0 - hud;
-        float radius = P[1].z;
-        vec3 bloom = (texture(uTex1, vUv).rgb * (0.6 + 0.45 * (1.0 - radius))
-                    + texture(uTex2, vUv).rgb * (0.9 * radius)) * P[1].x;
-        bloom = min(bloom, vec3(1.0)) * keep;
-        vec3 c = 1.0 - (1.0 - src) * (1.0 - bloom);
-        // Sky: where the skybox still shows (compared with the frame taken right after it was
-        // drawn) and, when depth is available, nothing solid was drawn. What the game drew over
-        // the sky without depth (sun glare, stars, smoke, a water surface) is carried over as its
-        // difference from the old sky; strong darkening is a solid object (leaves) and is kept.
-        if (P[7].z > 0.5 && P[7].w > 0.0) {
-            vec3 sky = texture(uTex6, vUv).rgb;
-            vec3 delta = src - sky;
-            float w;
-            if (P[7].x > 0.5) {
-                float darken = max(max(-delta.r, -delta.g), -delta.b);
-                w = texture(uTex4, vUv).r >= 0.9999 ? 1.0 - smoothstep(0.12, 0.35, darken) : 0.0;
-            } else {
-                w = all(lessThan(abs(delta), vec3(0.012))) ? 1.0 : 0.0;
-            }
-            if (w > 0.0) {
-                vec3 newSky = clamp(drawSky(viewDirection(vUv)) + delta, 0.0, 1.0);
-                newSky = 1.0 - (1.0 - newSky) * (1.0 - bloom);
-                c = mix(c, newSky, clamp(P[7].w, 0.0, 1.0) * keep * w);
-            }
-        }
-        if (P[6].w > 0.5) {
-            float ao = texture(uTex5, vUv).r * 0.5;
-            c *= 1.0 - clamp(ao * P[2].x, 0.0, 0.85) * keep;
-        }
-        if (P[7].x > 0.5 && P[3].x > 0.0) {
-            float d = texture(uTex4, vUv).r;
-            if (d < 0.9999) {
-                float dist = linearDepth(d);
-                float amount = P[3].x * (1.0 - exp(-max(dist - P[3].z, 0.0) / P[3].y)) * keep;
-                vec3 tint = mix(vec3(0.36, 0.58, 1.00), vec3(0.10, 0.12, 0.30), clamp(P[3].w, 0.0, 1.0));
-                c = mix(c, mix(c * vec3(0.80, 0.92, 1.22), tint, 0.5), amount);
-            }
-        }
-        if (P[6].y > 0.5) {
-            c = grade(c, vUv, hud);
-        }
-        if (P[7].y > 0.5) {
-            c = adjust(clamp(c, 0.0, 1.0), hud);
-        }
-        oColor = vec4(clamp(c, 0.0, 1.0), 1.0);
-    }
+    oColor = postFxMain(vUv, gl_FragCoord.xy);
 }
 )GLSL";
 
@@ -421,7 +70,8 @@ struct PostFxGL {
 };
 PostFxGL sFx;
 
-GLuint Compile(GLenum type, const char* source) {
+GLuint Compile(GLenum type, const std::string& text) {
+    const char* source = text.c_str();
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, nullptr);
     glCompileShader(shader);
@@ -440,7 +90,8 @@ GLuint Compile(GLenum type, const char* source) {
 
 bool InitEffects() {
     GLuint vs = Compile(GL_VERTEX_SHADER, kPostFxVs);
-    GLuint fs = Compile(GL_FRAGMENT_SHADER, kPostFxFs);
+    GLuint fs = Compile(GL_FRAGMENT_SHADER, std::string(kPostFxFsHead) + kPostFxShaderSky + kPostFxShaderGrade +
+                                                kPostFxShaderMain + kPostFxFsTail);
     if (vs == 0 || fs == 0) {
         return false;
     }

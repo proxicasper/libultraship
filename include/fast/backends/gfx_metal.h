@@ -57,6 +57,8 @@ struct hash_pair_shader_ids {
 
 namespace Fast {
 
+struct PostFxMetal;
+
 struct ShaderProgramMetal {
     uint64_t shader_id0;
     uint64_t shader_id1;
@@ -169,6 +171,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
     void* GetFramebufferTextureId(int fbId) override;
+    void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;
     void SetTextureFilter(FilteringMode mode) override;
@@ -238,6 +241,8 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     FilteringMode mCurrentFilterMode = FILTER_THREE_POINT;
 
     bool mNonUniformThreadgroupSupported;
+
+    PostFxMetal* mPostFx = nullptr; // screen effects (gfx_metal_postfx.cpp)
 };
 
 } // namespace Fast
