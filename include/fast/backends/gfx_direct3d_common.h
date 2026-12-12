@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 #include "../interpreter.h"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include "gfx_rendering_api.h"
 #include "d3d11.h"
@@ -69,6 +70,7 @@ struct ShaderProgramD3D11 {
 };
 
 class GfxWindowBackendDXGI;
+struct PostFxD3D11;
 
 class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
   public:
@@ -114,6 +116,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
     void* GetFramebufferTextureId(int fbId) override;
+    void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;
     void SetTextureFilter(FilteringMode mode) override;
@@ -192,6 +195,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
     uint32_t mReadbackStagingW = 0;
     uint32_t mReadbackStagingH = 0;
+
+    std::shared_ptr<PostFxD3D11> mPostFx; // screen effects (gfx_direct3d11_postfx.cpp)
 };
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,

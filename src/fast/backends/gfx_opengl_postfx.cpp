@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include "fast/backends/gfx_opengl.h"
+#include "fast/backends/postfx_passes.h"
 
 namespace Fast {
 namespace {
@@ -24,29 +25,9 @@ void main() {
 }
 )GLSL";
 
-// Parameters, packed so the same layout serves every backend:
-//  P[0] texel.xy, blur direction.xy
-//  P[1] bloom strength, threshold, radius, pass
-//  P[2] AO strength, AO radius, zNear, zFar
-//  P[3] haze amount, haze distance, haze start, night
-//  P[4] saturation, warmth, vignette, highlights
-//  P[5] selective colour, yellow shift, yellow desaturation, red boost
-//  P[6] golden hour, grading on, has HUD snapshot, has AO
-//  P[7] has depth, adjustments on, has sky snapshot, sky amount
-//  P[8] exposure (stops), contrast, highlights, shadows
-//  P[9] whites, blacks, temperature, tint
-//  P[10] vibrance, saturation
-//  P[11] sky zenith colour
-//  P[12] sky horizon colour, time (seconds)
-//  P[13] camera forward, cloud cover
-//  P[14] camera right (scaled to the screen edge)
-//  P[15] camera up (scaled to the screen edge)
-//  P[16] cloud colour, stars visible
-//  P[17] sun direction, sun visible
-//  P[18..19] colour mixer hue, P[20..21] saturation, P[22..23] luminance (8 bands each:
-//            red, orange, yellow, green, aqua, blue, purple, magenta)
-// Textures: 0 input, 1 half-size bloom, 2 quarter-size bloom, 3 HUD snapshot, 4 depth, 5 AO,
-// 6 sky snapshot (the frame right after the skybox was drawn).
+// The parameters in P and the textures are described in postfx_passes.h. The Direct3D 11 version of
+// this shader is in gfx_direct3d11_postfx.cpp: keep them the same.
+// The string is in two parts because Microsoft's compiler limits how long one can be.
 const char* kPostFxFs = POSTFX_GLSL_VERSION R"GLSL(
 in vec2 vUv;
 out vec4 oColor;
@@ -235,7 +216,7 @@ vec3 drawSky(vec3 d) {
     return col;
 }
 
-vec3 grade(vec3 c, vec2 uv, float hud) {
+)GLSL" R"GLSL(vec3 grade(vec3 c, vec2 uv, float hud) {
     float keep = 1.0 - hud;
     float lum0 = dot(c, vec3(0.299, 0.587, 0.114));
     c *= 1.0 + P[4].w * smoothstep(0.45, 0.95, lum0) * keep;
@@ -434,8 +415,8 @@ struct PostFxGL {
     bool failed = false;
     GLuint program = 0, vao = 0, fbo = 0, depthFbo = 0;
     GLint locP = -1;
-    GLuint half0 = 0, half1 = 0, quarter0 = 0, quarter1 = 0, out = 0, ao0 = 0, ao1 = 0, depth = 0;
-    GLuint menu0 = 0, menu1 = 0, menuHalf = 0, menuSmooth = 0;
+    GLuint targets[POSTFX_TEX_COUNT] = {}; // the textures the passes draw
+    GLuint depth = 0;
     int width = 0, height = 0, depthWidth = 0, depthHeight = 0;
 };
 PostFxGL sFx;
@@ -498,22 +479,18 @@ void MakeTexture(GLuint& tex, int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-// One full-screen pass into `target`, reading textures 0..6 (0 = none).
-void RunPass(GLuint target, int w, int h, float pass, const GLuint (&textures)[7], float params[24][4], float dx,
-          float dy, float texelW, float texelH) {
+// One full-screen pass. `textures` holds every texture the passes can name, 0 for those there are none of.
+void DrawPass(const PostFxPass& pass, const GLuint (&textures)[POSTFX_TEX_COUNT],
+              const float (&params)[kPostFxParams][4]) {
+    const GLuint target = textures[pass.target];
     glBindFramebuffer(GL_FRAMEBUFFER, sFx.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
-    glViewport(0, 0, w, h);
-    for (int i = 0; i < 7; i++) {
+    glViewport(0, 0, pass.width, pass.height);
+    for (int i = 0; i < kPostFxInputs; i++) {
         glActiveTexture(GL_TEXTURE0 + i);
-        glBindTexture(GL_TEXTURE_2D, textures[i] == target ? 0 : textures[i]);
+        glBindTexture(GL_TEXTURE_2D, textures[pass.inputs[i]]);
     }
-    params[0][0] = texelW;
-    params[0][1] = texelH;
-    params[0][2] = dx;
-    params[0][3] = dy;
-    params[1][3] = pass;
-    glUniform4fv(sFx.locP, 24, &params[0][0]);
+    glUniform4fv(sFx.locP, kPostFxParams, &params[0][0]);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
@@ -569,20 +546,12 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     }
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-    const int hw = w / 2 > 1 ? w / 2 : 1, hh = h / 2 > 1 ? h / 2 : 1;
-    const int qw = w / 4 > 1 ? w / 4 : 1, qh = h / 4 > 1 ? h / 4 : 1;
     if (sFx.width != w || sFx.height != h) {
-        MakeTexture(sFx.half0, hw, hh);
-        MakeTexture(sFx.half1, hw, hh);
-        MakeTexture(sFx.quarter0, qw, qh);
-        MakeTexture(sFx.quarter1, qw, qh);
-        MakeTexture(sFx.out, w, h);
-        MakeTexture(sFx.ao0, w, h);
-        MakeTexture(sFx.ao1, w, h);
-        MakeTexture(sFx.menuHalf, hw, hh);
-        MakeTexture(sFx.menuSmooth, hw, hh);
-        MakeTexture(sFx.menu0, qw, qh);
-        MakeTexture(sFx.menu1, qw, qh);
+        for (int i = kPostFxFirstTarget; i < POSTFX_TEX_COUNT; i++) {
+            int tw, th;
+            PostFxTexSize(i, w, h, tw, th);
+            MakeTexture(sFx.targets[i], tw, th);
+        }
         sFx.width = w;
         sFx.height = h;
     }
@@ -590,7 +559,7 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     // Depth (for AO, haze and finding the sky): copied out of the game's depth buffer. Multisampled
     // depth can't be read this way, so those effects are skipped with MSAA.
     bool hasDepth = false;
-    const bool wantDepth = effects && (s.ambientOcclusion || s.haze || (s.modernSky && s.skyAmount > 0.0f));
+    const bool wantDepth = effects && PostFxWantsDepth(s);
     if (wantDepth && s.freezeDepth) {
         hasDepth = sFx.depth != 0 && sFx.depthWidth == w && sFx.depthHeight == h;
     } else if (wantDepth && fb.has_depth_buffer && fb.msaa_level <= 1 && fb.fbo != 0) {
@@ -621,108 +590,22 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
         hasDepth = true;
     }
 
-    float P[24][4] = {};
-    P[1][0] = s.bloom ? s.bloomStrength : 0.0f;
-    P[1][1] = s.bloomThreshold;
-    P[1][2] = s.bloomRadius < 0.0f ? 0.0f : (s.bloomRadius > 1.0f ? 1.0f : s.bloomRadius);
-    P[2][0] = s.aoStrength;
-    P[2][1] = s.aoRadius;
-    P[2][2] = s.zNear;
-    P[2][3] = s.zFar;
-    P[3][0] = s.haze ? s.hazeAmount : 0.0f;
-    P[3][1] = s.hazeDistance > 1.0f ? s.hazeDistance : 1.0f;
-    P[3][2] = s.hazeStart;
-    P[3][3] = s.grading ? s.night : 0.0f;
-    P[4][0] = s.saturation;
-    P[4][1] = s.warmth;
-    P[4][2] = s.vignette;
-    P[4][3] = s.highlights;
-    P[5][0] = s.selectiveColor;
-    P[5][1] = s.yellowShift;
-    P[5][2] = s.yellowDesaturate;
-    P[5][3] = s.redBoost;
-    P[6][0] = s.grading ? s.goldenHour : 0.0f;
-    P[6][1] = s.grading ? 1.0f : 0.0f;
-    P[6][2] = snapshot != 0 ? 1.0f : 0.0f;
-    P[7][0] = hasDepth ? 1.0f : 0.0f;
-    P[7][1] = s.adjust ? 1.0f : 0.0f;
-    P[7][2] = sky != 0 ? 1.0f : 0.0f;
-    P[7][3] = s.haveCamera ? s.skyAmount : 0.0f;
-    for (int i = 0; i < 3; i++) {
-        P[11][i] = s.skyZenith[i];
-        P[12][i] = s.skyHorizon[i];
-        P[13][i] = s.camForward[i];
-        P[14][i] = s.camRight[i];
-        P[15][i] = s.camUp[i];
-        P[16][i] = s.cloudColor[i];
-        P[17][i] = s.sunDirection[i];
-    }
-    P[12][3] = s.skyTime;
-    P[13][3] = s.cloudCover;
-    P[16][3] = s.starsVisible;
-    P[17][3] = s.sunVisible;
-    P[8][0] = s.exposure;
-    P[8][1] = s.contrast;
-    P[8][2] = s.highlightsAdjust;
-    P[8][3] = s.shadows;
-    P[9][0] = s.whites;
-    P[9][1] = s.blacks;
-    P[9][2] = s.temperature;
-    P[9][3] = s.tint;
-    P[10][0] = s.vibrance;
-    P[10][1] = s.saturationAdjust;
-    for (int i = 0; i < 8; i++) {
-        P[18 + i / 4][i % 4] = s.mixHue[i];
-        P[20 + i / 4][i % 4] = s.mixSaturation[i];
-        P[22 + i / 4][i % 4] = s.mixLuminance[i];
-    }
-
     glUseProgram(sFx.program);
     glBindVertexArray(sFx.vao);
-    const GLuint src = fb.clrbuf;
-    const float tw = 1.0f / (float)w, th = 1.0f / (float)h;
-    if (effects) {
-        if (s.bloom) {
-            // Bloom from the world only (the HUD snapshot) when there is one.
-            RunPass(sFx.half0, hw, hh, 0.0f, { snapshot ? snapshot : src, 0, 0, 0, 0, 0, 0 }, P, 0, 0, tw, th);
-            const float spread = 0.5f + 0.5f * P[1][2];
-            const float hx = 1.0f / (float)hw, hy = 1.0f / (float)hh;
-            RunPass(sFx.half1, hw, hh, 1.0f, { sFx.half0, 0, 0, 0, 0, 0, 0 }, P, spread, 0, hx, hy);
-            RunPass(sFx.half0, hw, hh, 1.0f, { sFx.half1, 0, 0, 0, 0, 0, 0 }, P, 0, spread, hx, hy);
-            RunPass(sFx.quarter0, qw, qh, 2.0f, { sFx.half0, 0, 0, 0, 0, 0, 0 }, P, 0, 0, hx, hy);
-            const float qx = 1.0f / (float)qw, qy = 1.0f / (float)qh;
-            for (int i = 0; i < 2; i++) {
-                RunPass(sFx.quarter1, qw, qh, 1.0f, { sFx.quarter0, 0, 0, 0, 0, 0, 0 }, P, 1, 0, qx, qy);
-                RunPass(sFx.quarter0, qw, qh, 1.0f, { sFx.quarter1, 0, 0, 0, 0, 0, 0 }, P, 0, 1, qx, qy);
-            }
-        }
-        const GLuint depth = hasDepth ? sFx.depth : 0;
-        if (hasDepth && s.ambientOcclusion) {
-            RunPass(sFx.ao0, w, h, 3.0f, { 0, 0, 0, 0, depth, 0, 0 }, P, 0, 0, tw, th);
-            RunPass(sFx.ao1, w, h, 4.0f, { sFx.ao0, 0, 0, 0, depth, 0, 0 }, P, 1, 0, tw, th);
-            RunPass(sFx.ao0, w, h, 4.0f, { sFx.ao1, 0, 0, 0, depth, 0, 0 }, P, 0, 1, tw, th);
-            P[6][3] = 1.0f;
-        }
-        RunPass(sFx.out, w, h, 5.0f,
-             { src, s.bloom ? sFx.half0 : 0, s.bloom ? sFx.quarter0 : 0, snapshot, depth, P[6][3] > 0.5f ? sFx.ao0 : 0, sky },
-             P, 0, 0, tw, th);
+    GLuint textures[POSTFX_TEX_COUNT];
+    for (int i = 0; i < POSTFX_TEX_COUNT; i++) {
+        textures[i] = sFx.targets[i];
     }
-    const GLuint shown = effects ? sFx.out : src;
-
-    // Menu background: the shown frame blurred at a quarter of its size, then smoothed back up
-    // to half size so it shows as a soft blur rather than blocks when stretched over the screen.
+    textures[POSTFX_SOURCE] = fb.clrbuf;
+    textures[POSTFX_HUD_SNAPSHOT] = snapshot;
+    textures[POSTFX_SKY_SNAPSHOT] = sky;
+    textures[POSTFX_DEPTH] = hasDepth ? sFx.depth : 0;
+    const PostFxFrame frame = { w, h, effects, snapshot != 0, sky != 0, hasDepth };
+    RunPostFxPasses(s, frame, [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
+        DrawPass(pass, textures, params);
+    });
     if (s.menuBlur) {
-        const float hx = 1.0f / (float)hw, hy = 1.0f / (float)hh;
-        const float qx = 1.0f / (float)qw, qy = 1.0f / (float)qh;
-        RunPass(sFx.menuHalf, hw, hh, 2.0f, { shown, 0, 0, 0, 0, 0, 0 }, P, 0, 0, tw, th);
-        RunPass(sFx.menu0, qw, qh, 2.0f, { sFx.menuHalf, 0, 0, 0, 0, 0, 0 }, P, 0, 0, hx, hy);
-        for (int i = 0; i < 2; i++) {
-            RunPass(sFx.menu1, qw, qh, 1.0f, { sFx.menu0, 0, 0, 0, 0, 0, 0 }, P, 1.0f, 0, qx, qy);
-            RunPass(sFx.menu0, qw, qh, 1.0f, { sFx.menu1, 0, 0, 0, 0, 0, 0 }, P, 0, 1.0f, qx, qy);
-        }
-        RunPass(sFx.menuHalf, hw, hh, 1.0f, { sFx.menu0, 0, 0, 0, 0, 0, 0 }, P, 0.5f, 0, qx, qy);
-        RunPass(sFx.menuSmooth, hw, hh, 1.0f, { sFx.menuHalf, 0, 0, 0, 0, 0, 0 }, P, 0, 1.0f, hx, hy);
-        GetPostFxSettings().menuBackdrop = (uintptr_t)sFx.menuSmooth;
+        GetPostFxSettings().menuBackdrop = (uintptr_t)sFx.targets[POSTFX_MENU_SMOOTH];
     }
 
     // Restore the game's renderer state.
@@ -744,7 +627,7 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     glUseProgram((GLuint)prevProgram);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
-    return effects ? (void*)(uintptr_t)sFx.out : GetFramebufferTextureId(fbId);
+    return effects ? (void*)(uintptr_t)sFx.targets[POSTFX_OUT] : GetFramebufferTextureId(fbId);
 }
 
 } // namespace Fast
