@@ -8,6 +8,7 @@
 #include "ship/resource/ResourceManager.h"
 #include "ship/Context.h"
 #include "ship/window/Window.h"
+#include "ship/window/gui/Gui.h"
 #include "ship/utils/StringHelper.h"
 
 namespace Ship {
@@ -75,6 +76,12 @@ bool GameOverlay::SetTitleCard(const std::string& font, const std::string& text,
 
 void GameOverlay::DrawTitleCard() {
     if (mTitleText.empty() || mTitleAlpha <= 0.0f || ImGui::GetTime() >= mTitleExpire || !HasFont(mTitleFont)) {
+        return;
+    }
+    // The overlay sits above every window, so while the menu is open the card would cover it.
+    // Hidden instead (the menu's backdrop shows the game without it anyway).
+    auto gui = Context::GetRawInstance()->GetWindow()->GetGui();
+    if (gui != nullptr && gui->GetMenu() != nullptr && gui->GetMenu()->IsVisible()) {
         return;
     }
     ImFont* font = mFonts[mTitleFont];

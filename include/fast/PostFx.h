@@ -67,6 +67,11 @@ struct PostFxSettings {
     float tint = 0.0f;
     float vibrance = 0.0f;
     float saturationAdjust = 0.0f;
+    // Colour mixer, -1..1 per hue band: red, orange, yellow, green, aqua, blue, purple, magenta.
+    // Hue shifts toward the neighbouring bands; saturation and luminance scale that band only.
+    float mixHue[8] = {};
+    float mixSaturation[8] = {};
+    float mixLuminance[8] = {};
 
     // Framebuffer holding the world before the HUD was drawn, or -1. Pixels that
     // differ from it are HUD and are left out of the effects.

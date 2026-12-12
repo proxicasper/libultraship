@@ -43,12 +43,14 @@ void main() {
 //  P[15] camera up (scaled to the screen edge)
 //  P[16] cloud colour, stars visible
 //  P[17] sun direction, sun visible
+//  P[18..19] colour mixer hue, P[20..21] saturation, P[22..23] luminance (8 bands each:
+//            red, orange, yellow, green, aqua, blue, purple, magenta)
 // Textures: 0 input, 1 half-size bloom, 2 quarter-size bloom, 3 HUD snapshot, 4 depth, 5 AO,
 // 6 sky snapshot (the frame right after the skybox was drawn).
 const char* kPostFxFs = POSTFX_GLSL_VERSION R"GLSL(
 in vec2 vUv;
 out vec4 oColor;
-uniform vec4 P[18];
+uniform vec4 P[24];
 uniform sampler2D uTex0;
 uniform sampler2D uTex1;
 uniform sampler2D uTex2;
@@ -266,6 +268,39 @@ vec3 grade(vec3 c, vec2 uv, float hud) {
     return hsv2rgb(hsv);
 }
 
+// Colour mixer band value: band i (0..7) of the 8 values starting at P[base].
+float mixerBand(int base, int i) {
+    return P[base + i / 4][i - (i / 4) * 4];
+}
+
+// Lightroom-style colour mixer. Each pixel's hue falls between two of the 8 band centres
+// (red 0, orange 30, yellow 60, green 120, aqua 180, blue 240, purple 270, magenta 300 degrees)
+// and takes their settings blended by how close it is. Greys are left alone.
+vec3 colourMixer(vec3 c) {
+    vec3 hsv = rgb2hsv(max(c, vec3(0.0)));
+    float centres[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0, 360.0);
+    float h = hsv.x * 360.0;
+    int i = 0;
+    for (int k = 0; k < 8; k++) {
+        if (h >= centres[k]) {
+            i = k;
+        }
+    }
+    int j = i == 7 ? 0 : i + 1;
+    float span = centres[i + 1] - centres[i];
+    float t = smoothstep(0.0, 1.0, (h - centres[i]) / span);
+    float hueAmt = mix(mixerBand(18, i), mixerBand(18, j), t);
+    float satAmt = mix(mixerBand(20, i), mixerBand(20, j), t);
+    float lumAmt = mix(mixerBand(22, i), mixerBand(22, j), t);
+    // Colourful pixels get the full change; near-greys barely any.
+    float colourful = smoothstep(0.02, 0.25, hsv.y);
+    // Hue: up to half the way to the neighbouring band (about 15-30 degrees).
+    hsv.x = fract(hsv.x + hueAmt * 0.5 * span / 360.0 * colourful + 1.0);
+    hsv.y = clamp(hsv.y * (1.0 + satAmt * colourful), 0.0, 1.0);
+    hsv.z = max(hsv.z * (1.0 + 0.5 * lumAmt * colourful), 0.0);
+    return hsv2rgb(hsv);
+}
+
 // Lightroom-style basic adjustments on the finished image.
 vec3 adjust(vec3 c, float hud) {
     float keep = 1.0 - hud;
@@ -285,6 +320,7 @@ vec3 adjust(vec3 c, float hud) {
     float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
     c = mix(vec3(lum), c, 1.0 + P[10].x * (1.0 - clamp(sat, 0.0, 1.0)));
     c = mix(vec3(lum), c, 1.0 + P[10].y);
+    c = colourMixer(c);
     return mix(orig, c, keep);
 }
 
@@ -452,7 +488,7 @@ void MakeTexture(GLuint& tex, int w, int h) {
 }
 
 // One full-screen pass into `target`, reading textures 0..6 (0 = none).
-void RunPass(GLuint target, int w, int h, float pass, const GLuint (&textures)[7], float params[18][4], float dx,
+void RunPass(GLuint target, int w, int h, float pass, const GLuint (&textures)[7], float params[24][4], float dx,
           float dy, float texelW, float texelH) {
     glBindFramebuffer(GL_FRAMEBUFFER, sFx.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
@@ -466,7 +502,7 @@ void RunPass(GLuint target, int w, int h, float pass, const GLuint (&textures)[7
     params[0][2] = dx;
     params[0][3] = dy;
     params[1][3] = pass;
-    glUniform4fv(sFx.locP, 18, &params[0][0]);
+    glUniform4fv(sFx.locP, 24, &params[0][0]);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
@@ -574,7 +610,7 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
         hasDepth = true;
     }
 
-    float P[18][4] = {};
+    float P[24][4] = {};
     P[1][0] = s.bloom ? s.bloomStrength : 0.0f;
     P[1][1] = s.bloomThreshold;
     P[1][2] = s.bloomRadius < 0.0f ? 0.0f : (s.bloomRadius > 1.0f ? 1.0f : s.bloomRadius);
@@ -624,6 +660,11 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     P[9][3] = s.tint;
     P[10][0] = s.vibrance;
     P[10][1] = s.saturationAdjust;
+    for (int i = 0; i < 8; i++) {
+        P[18 + i / 4][i % 4] = s.mixHue[i];
+        P[20 + i / 4][i % 4] = s.mixSaturation[i];
+        P[22 + i / 4][i % 4] = s.mixLuminance[i];
+    }
 
     glUseProgram(sFx.program);
     glBindVertexArray(sFx.vao);
