@@ -26,6 +26,27 @@ struct TextStyle {
     float baseline = 0.0f;                      // em, +up
 };
 
+/** @brief One dialogue character as the game would have drawn it (game screen units, 320x240). */
+struct DialogueChar {
+    unsigned int code = 0;               // in the chosen font (Unicode, or the picture font's own code)
+    bool icon = false;                   // a button icon: drawn from DialogueSettings::iconFont
+    ImVec2 pos = ImVec2(0.0f, 0.0f);    // top-left of the game's letter cell
+    ImVec4 colour = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+    float cell = 12.0f;                  // the game's letter cell size
+    float advance = 0.0f;                // the game's own advance for this character
+    bool centred = false;                // the game centres this line
+    float lineCentreX = 160.0f;          // where a centred line is centred
+    float rightLimit = 320.0f;           // the text box's inner right edge
+};
+
+/** @brief How custom dialogue text is drawn. */
+struct DialogueSettings {
+    std::string font;     // font name (ImFont or picture font)
+    std::string iconFont; // picture font holding the button icons (the game's letters)
+    TextStyle style;
+    float size = 1.0f;    // times the game's letter size
+};
+
 /**
  * @brief A font made of pictures (like the game's own letters): one square cell per character
  *        in a single texture. Drawn at "size" pixels per cell.
@@ -148,6 +169,14 @@ class GameOverlay {
      */
     void SetCurrentFont(const std::string& name);
 
+    /**
+     * @brief Adds one dialogue character for game frame @p frame. A new frame number starts a new
+     *        set; the latest set is drawn until characters stop arriving.
+     */
+    void AddDialogueChar(const DialogueChar& character, uint32_t frame);
+    /** @brief Font and style for dialogue added with AddDialogueChar(). */
+    void SetDialogueSettings(const DialogueSettings& settings);
+
     /** @brief Renders all active overlays for the current frame. Called by Gui::DrawGame(). */
     void Draw();
 
@@ -232,6 +261,13 @@ class GameOverlay {
     Layout LayOut(const std::string& font, float size, const std::string& text, const TextStyle& style);
     void RememberFontData(ImFont* font, const void* data, size_t size);
     float KernAdvance(ImFont* font, float size, unsigned int left, unsigned int right);
+
+    /** @brief Draws the dialogue text added with AddDialogueChar(), if it is still current. */
+    void DrawDialogue();
+    std::vector<DialogueChar> mDialogue;
+    uint32_t mDialogueFrame = 0;
+    double mDialogueExpire = 0.0;
+    DialogueSettings mDialogueSettings;
 
     /** @brief Draws the title card set by SetTitleCard(), if it is still current. */
     void DrawTitleCard();

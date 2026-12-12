@@ -110,3 +110,38 @@ index a1e29e849bc8..ee64116ff0cf 100644
 +
 +// handle https://github.com/ocornut/imgui/issues/1641 the old way
 +#define ImTextureID void*
+
+Rounded arrows (Artist Hub): RenderArrow draws a rounded triangle, like a guitar pick,
+instead of a sharp one. Used by every combo box, tree node and collapsing header.
+---
+diff --git a/imgui_draw.cpp b/imgui_draw.cpp
+index 7c4eaa4b3..b03741617 100644
+--- a/imgui_draw.cpp
++++ b/imgui_draw.cpp
+@@ -4359,7 +4359,25 @@ void ImGui::RenderArrow(ImDrawList* draw_list, ImVec2 pos, ImU32 col, ImGuiDir d
+         IM_ASSERT(0);
+         break;
+     }
+-    draw_list->AddTriangleFilled(center + a, center + b, center + c, col);
++    // A rounded triangle (like a guitar pick) instead of a sharp one: the smooth curve
++    // r = R / (1 - k cos 3(t - tip)), sized like the old triangle and centred in the same box.
++    IM_UNUSED(b);
++    IM_UNUSED(c);
++    const float k = 0.12f;
++    const float tip = (dir == ImGuiDir_Down) ? IM_PI * 0.5f : (dir == ImGuiDir_Up) ? -IM_PI * 0.5f
++                    : (dir == ImGuiDir_Left) ? IM_PI : 0.0f;
++    const float R = ImFabs(r) * 0.78f;
++    const float shift = (R / (1.0f - k) - R / (1.0f + k)) * 0.5f; // tip side is longer: centre the box
++    const ImVec2 mid = center - ImVec2(ImCos(tip), ImSin(tip)) * shift;
++    IM_UNUSED(a);
++    const int segments = 36;
++    for (int i = 0; i < segments; i++)
++    {
++        const float t = IM_PI * 2.0f * (float)i / (float)segments;
++        const float rr = R / (1.0f - k * ImCos(3.0f * (t - tip)));
++        draw_list->PathLineTo(mid + ImVec2(ImCos(t), ImSin(t)) * rr);
++    }
++    draw_list->PathFillConvex(col);
+ }
+ 
+ void ImGui::RenderBullet(ImDrawList* draw_list, ImVec2 pos, ImU32 col)

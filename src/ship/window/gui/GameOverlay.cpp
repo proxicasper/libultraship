@@ -140,6 +140,127 @@ float GameOverlay::KernAdvance(ImFont* font, float size, unsigned int left, unsi
     return kern * stbtt_ScaleForPixelHeight(&info, font->FontSize) * (size / font->FontSize);
 }
 
+void GameOverlay::AddDialogueChar(const DialogueChar& character, uint32_t frame) {
+    if (frame != mDialogueFrame || ImGui::GetTime() >= mDialogueExpire) {
+        mDialogue.clear();
+        mDialogueFrame = frame;
+    }
+    mDialogue.push_back(character);
+    // A little longer than the title card: the game updates slower than it draws.
+    mDialogueExpire = ImGui::GetTime() + 0.2;
+}
+
+void GameOverlay::SetDialogueSettings(const DialogueSettings& settings) {
+    mDialogueSettings = settings;
+}
+
+void GameOverlay::DrawDialogue() {
+    if (mDialogue.empty() || ImGui::GetTime() >= mDialogueExpire || !HasFont(mDialogueSettings.font)) {
+        return;
+    }
+    auto gui = Context::GetRawInstance()->GetWindow()->GetGui();
+    if (gui != nullptr && gui->GetMenu() != nullptr && gui->GetMenu()->IsVisible()) {
+        return;
+    }
+    const DialogueSettings& set = mDialogueSettings;
+    const TextStyle& style = set.style;
+    const float screenW = GetScreenWidth();
+    const float screenH = GetScreenHeight();
+    // Text boxes are drawn in the middle 4:3 of the screen, 240 game pixels tall.
+    const float k = screenH / 240.0f;
+    const float left43 = (screenW - screenH * 4.0f / 3.0f) * 0.5f;
+    const ImVec2 origin = ImGui::GetWindowPos();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const bool bitmap = IsBitmapFont(set.font);
+    const bool hasIcons = HasFont(set.iconFont);
+
+    // Lines in drawing order; a line is the characters sharing a game y.
+    std::vector<std::pair<size_t, size_t>> lines;
+    for (size_t i = 0; i < mDialogue.size(); i++) {
+        if (lines.empty() || mDialogue[i].pos.y != mDialogue[lines.back().first].pos.y) {
+            lines.push_back({ i, i + 1 });
+        } else {
+            lines.back().second = i + 1;
+        }
+    }
+    const float firstY = mDialogue.front().pos.y;
+
+    for (const auto& [from, to] : lines) {
+        const DialogueChar& first = mDialogue[from];
+        // A picture font is sized by its cell, like the game's; other fonts by their line height.
+        float size = first.cell * k * set.size * (bitmap ? 1.0f : 1.15f);
+        // Width of this line in our font: our own advances, and the game's gaps (spaces, shifts) kept.
+        auto measure = [&](float sz) {
+            float x = 0.0f, expected = first.pos.x;
+            unsigned int prev = 0;
+            for (size_t i = from; i < to; i++) {
+                const DialogueChar& c = mDialogue[i];
+                x += (c.pos.x - expected) * k * set.size; // the game's own gap (spaces, shifts), sized with the text
+                if (c.icon && hasIcons) {
+                    x += c.advance * k;
+                } else {
+                    char utf8[5] = {};
+                    ImTextCharToUtf8(utf8, c.code);
+                    if (!bitmap && prev != 0) {
+                        x += KernAdvance(GetFont(set.font), sz, prev, c.code) * style.kerning;
+                    }
+                    x += MeasureStyledLine(set.font, sz, utf8, style) + style.tracking * sz;
+                }
+                expected = c.pos.x + c.advance;
+                prev = c.icon ? 0 : c.code;
+            }
+            return x;
+        };
+        float width = measure(size);
+        float startX = first.pos.x * k;
+        if (first.centred) {
+            startX = first.lineCentreX * k - width * 0.5f;
+        }
+        // Too wide for the box: shrink this line until it fits.
+        const float room = first.rightLimit * k - startX;
+        if (width > room && room > 0.0f) {
+            size *= room / width;
+            width = measure(size);
+        }
+        const float y = (firstY + (first.pos.y - firstY) * style.leading) * k;
+
+        float x = 0.0f, expected = first.pos.x;
+        unsigned int prev = 0;
+        for (size_t i = from; i < to; i++) {
+            const DialogueChar& c = mDialogue[i];
+            x += (c.pos.x - expected) * k * set.size;
+            const ImVec2 at(origin.x + left43 + startX + x, origin.y + y);
+            // The default white text takes the style's colour; the game's coloured words keep theirs.
+            const bool isDefault = c.colour.x >= 0.99f && c.colour.y >= 0.99f && c.colour.z >= 0.99f;
+            TextStyle charStyle = style;
+            charStyle.color = isDefault ? style.color : ImVec4(c.colour.x, c.colour.y, c.colour.z, style.color.w);
+            if (c.icon && hasIcons) {
+                // Button icons: the game's own pictures, in the button's colour, at the game's size.
+                TextStyle iconStyle = charStyle;
+                iconStyle.color = ImVec4(c.colour.x, c.colour.y, c.colour.z, 1.0f);
+                iconStyle.baseline = 0.0f;
+                char utf8[5] = {};
+                ImTextCharToUtf8(utf8, c.code);
+                DrawStyledLine(drawList, set.iconFont, c.cell * k, ImVec2(at.x, origin.y + first.pos.y * k), utf8,
+                               iconStyle, c.colour.w);
+                x += c.advance * k;
+            } else {
+                char utf8[5] = {};
+                ImTextCharToUtf8(utf8, c.code);
+                if (!bitmap && prev != 0) {
+                    const float kern = KernAdvance(GetFont(set.font), size, prev, c.code) * style.kerning;
+                    x += kern;
+                }
+                DrawStyledLine(drawList, set.font, size, ImVec2(origin.x + left43 + startX + x, at.y), utf8, charStyle,
+                               c.colour.w);
+                x += MeasureStyledLine(set.font, size, utf8, style) + style.tracking * size;
+            }
+            expected = c.pos.x + c.advance;
+            prev = c.icon ? 0 : c.code;
+        }
+    }
+}
+
 void GameOverlay::SetTitleCardStyle(const TextStyle& style) {
     mTitleStyle = style;
 }
@@ -538,6 +659,7 @@ void GameOverlay::Draw() {
         }
     }
 
+    DrawDialogue();
     DrawTitleCard();
     ImGui::End();
 }
