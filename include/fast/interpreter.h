@@ -97,11 +97,12 @@ struct ColorCombinerKey {
 #endif
 };
 
-#define SHADER_MAX_TEXTURES 7
+#define SHADER_MAX_TEXTURES 8
 #define SHADER_FIRST_TEXTURE 0
 #define SHADER_FIRST_MASK_TEXTURE 2
 #define SHADER_FIRST_REPLACEMENT_TEXTURE 4
 #define SHADER_NORMAL_TEXTURE 6
+#define SHADER_MATERIAL_TEXTURE 7
 
 struct CCFeatures {
     int c[2][2][4];
@@ -241,7 +242,8 @@ struct LoadedVertex {
     float pos[3];     // model-space position (lit vertices only)
     float ldir[2][3]; // the two brightest directional lights: direction towards the light, model space
     float lcol[2][3]; // their colours, 0..1
-    float view[3];    // unit vector towards the eye, model space; zero when the vertex isn't cel shaded
+    float view[3];    // unit vector towards the eye, model space; zero when nothing needs it
+    bool cel;         // cel shaded
     RGBA base;        // the colour without those two lights, for cel shading to add its own
     uint8_t clip_rej;
 };
@@ -466,7 +468,9 @@ class Interpreter {
     void ImportTextureImg(int tile, bool importReplacement);
     void ImportTexture(int i, int tile, bool importReplacement);
     void ImportTextureMask(int i, int tile);
-    void ImportTextureNormal(int tile, uint32_t cms, uint32_t cmt);
+    // Binds the map paired with a tile's texture (its path plus `suffix`), or a 1x1 `flat` one.
+    void ImportTextureMap(int slot, const char* suffix, const uint8_t* flat, int tile, uint32_t cms, uint32_t cmt,
+                          bool enabled);
     void CalculateNormalDir(const F3DLight_t*, float coeffs[3]);
     // Opt-in memoization of OTR texture-path resolution, keyed by display-list
     // pointer and dropped with the texture cache. Safe for ports whose display
@@ -541,7 +545,7 @@ class Interpreter {
 
     GfxTextureCache mTextureCache{};
     std::unordered_map<const void*, std::shared_ptr<Ship::IResource>> mResolvedResourceCache;
-    std::unordered_map<std::string, std::shared_ptr<Fast::Texture>> mNormalMapResources;
+    std::unordered_map<std::string, std::shared_ptr<Fast::Texture>> mTextureMapResources;
     bool mResolvedResourceCacheEnabled = false;
     std::map<ColorCombinerKey, ColorCombiner> mColorCombinerPool; // color_combiner_pool;
     std::map<ColorCombinerKey, ColorCombiner>::iterator mPrevCombiner = mColorCombinerPool.end();

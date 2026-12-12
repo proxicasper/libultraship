@@ -119,11 +119,11 @@ struct FrameUniforms {
     simd::int1 frameCount;
     simd::float1 noiseScale;
     simd::float2 pad;
-    simd::float4 celShading[2]; // see PackCelShading
+    simd::float4 shading[2]; // see PackShading
 };
 
 struct DrawUniforms {
-    simd::int1 textureFiltering[SHADER_NORMAL_TEXTURE]; // must match the Metal shader; normal maps are OpenGL-only
+    simd::int1 textureFiltering[SHADER_NORMAL_TEXTURE]; // must match the Metal shader; the maps after these are always linear
     simd::float1 prim_depth;
 };
 

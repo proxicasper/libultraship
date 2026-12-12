@@ -33,7 +33,7 @@
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/PostFx.h"
-#include "fast/CelShading.h"
+#include "fast/Shading.h"
 #include <chrono>
 
 #include "ship/window/gui/Gui.h"
@@ -485,7 +485,7 @@ void Interpreter::TextureCacheClear() {
     mTextureCache.map.clear();
     mTextureCache.lru.clear();
     mResolvedResourceCache.clear();
-    mNormalMapResources.clear();
+    mTextureMapResources.clear();
     // Pre-allocate buckets so the map never rehashes during normal operation.
     // Rehashing invalidates all iterators, including those stored in LRU entries.
     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
@@ -1462,55 +1462,53 @@ void Interpreter::ImportTextureMask(int i, int tile) {
     mRapi->UploadTexture(mTexUploadBuffer, width, height);
 }
 
-void Interpreter::ImportTextureNormal(int tile, uint32_t cms, uint32_t cmt) {
-    static const uint8_t flatNormal[] = { 128, 128, 255, 255 };
+void Interpreter::ImportTextureMap(int slot, const char* suffix, const uint8_t* flat, int tile, uint32_t cms,
+                                   uint32_t cmt, bool enabled) {
     const uint32_t tmemIndex = mRdp->texture_tile[tile].tmem_index;
     const RawTexMetadata& metadata = mRdp->loaded_texture[tmemIndex].raw_tex_metadata;
-    std::shared_ptr<Fast::Texture> normalMap;
+    std::shared_ptr<Fast::Texture> map;
 
-    if (metadata.resource != nullptr) {
-        std::string normalPath(GetBaseTexturePath(metadata.resource->GetInitData()->Path));
-        normalPath += "_nrm";
+    if (enabled && metadata.resource != nullptr) {
+        std::string mapPath(GetBaseTexturePath(metadata.resource->GetInitData()->Path));
+        mapPath += suffix;
 
-        auto cachedResource = mNormalMapResources.find(normalPath);
-        if (cachedResource != mNormalMapResources.end()) {
-            normalMap = cachedResource->second;
+        auto cachedResource = mTextureMapResources.find(mapPath);
+        if (cachedResource != mTextureMapResources.end()) {
+            map = cachedResource->second;
         } else {
-            auto resource = Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(normalPath);
-            if (resource != nullptr) {
-                normalMap = std::dynamic_pointer_cast<Fast::Texture>(resource);
-                if (normalMap != nullptr) {
-                    mNormalMapResources.emplace(std::move(normalPath), normalMap);
-                } else {
-                    SPDLOG_ERROR("Normal map resource {} is not a texture", normalPath);
-                }
+            auto resource = Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(mapPath);
+            map = std::dynamic_pointer_cast<Fast::Texture>(resource);
+            if (resource != nullptr && map == nullptr) {
+                SPDLOG_ERROR("Texture map resource {} is not a texture", mapPath);
             }
+            // Most textures have no map: remember that too, so the archives aren't searched for every triangle.
+            mTextureMapResources.emplace(std::move(mapPath), map);
         }
     }
 
-    const uint8_t* imageData = flatNormal;
+    const uint8_t* imageData = flat;
     uint32_t width = 1;
     uint32_t height = 1;
-    uint32_t imageDataSize = sizeof(flatNormal);
+    uint32_t imageDataSize = 4;
 
-    if (normalMap != nullptr) {
-        const size_t requiredSize = static_cast<size_t>(normalMap->Width) * normalMap->Height * 4;
+    if (map != nullptr) {
+        const size_t requiredSize = static_cast<size_t>(map->Width) * map->Height * 4;
         const bool validImage =
-            normalMap->Type == Fast::TextureType::RGBA32bpp && normalMap->ImageData != nullptr &&
-            normalMap->Width > 0 && normalMap->Height > 0 && normalMap->ImageDataSize >= requiredSize;
+            map->Type == Fast::TextureType::RGBA32bpp && map->ImageData != nullptr &&
+            map->Width > 0 && map->Height > 0 && map->ImageDataSize >= requiredSize;
         if (validImage) {
-            imageData = normalMap->ImageData;
-            width = normalMap->Width;
-            height = normalMap->Height;
-            imageDataSize = normalMap->ImageDataSize;
+            imageData = map->ImageData;
+            width = map->Width;
+            height = map->Height;
+            imageDataSize = map->ImageDataSize;
         } else {
-            SPDLOG_ERROR("Normal map resource has invalid RGBA32 image data");
+            SPDLOG_ERROR("Texture map resource for slot {} has invalid RGBA32 image data", slot);
         }
     }
 
     TextureCacheKey key = { imageData, {}, 0, 0, 0, imageDataSize };
     auto cachedTexture = mTextureCache.map.find(key);
-    TextureCacheNode* currentTexture = mRenderingState.mTextures[SHADER_NORMAL_TEXTURE];
+    TextureCacheNode* currentTexture = mRenderingState.mTextures[slot];
     const bool isCurrentTexture = cachedTexture != mTextureCache.map.end() && currentTexture == &*cachedTexture;
     const bool samplerChanged = isCurrentTexture &&
                                 (!currentTexture->second.linear_filter || currentTexture->second.cms != cms ||
@@ -1520,14 +1518,14 @@ void Interpreter::ImportTextureNormal(int tile, uint32_t cms, uint32_t cmt) {
         Flush();
     }
 
-    if (!TextureCacheLookup(SHADER_NORMAL_TEXTURE, key)) {
+    if (!TextureCacheLookup(slot, key)) {
         mRapi->UploadTexture(imageData, width, height);
     }
 
-    TextureCacheNode* boundTexture = mRenderingState.mTextures[SHADER_NORMAL_TEXTURE];
+    TextureCacheNode* boundTexture = mRenderingState.mTextures[slot];
     if (boundTexture->second.linear_filter != true || boundTexture->second.cms != cms ||
         boundTexture->second.cmt != cmt) {
-        mRapi->SetSamplerParameters(SHADER_NORMAL_TEXTURE, true, cms, cmt);
+        mRapi->SetSamplerParameters(slot, true, cms, cmt);
         boundTexture->second.linear_filter = true;
         boundTexture->second.cms = cms;
         boundTexture->second.cmt = cmt;
@@ -1758,11 +1756,12 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             }
         }
     }
-    const CelShadingSettings& celSettings = GetCelShadingSettings();
-    const bool cel = celSettings.enabled && (mRsp->geometry_mode & G_LIGHTING) != 0 &&
-                     (celSettings.scenery || (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0);
+    const ShadingSettings& shading = GetShadingSettings();
+    const bool lit = (mRsp->geometry_mode & G_LIGHTING) != 0;
+    const bool cel = lit && shading.cel && (shading.celScenery || (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0);
+    const bool needsView = lit && (cel || shading.materials);
     double eye[4];
-    if (cel) {
+    if (needsView) {
         EyeInModelSpace(mRsp->MP_matrix, eye);
     }
     // The two brightest directional lights: those the shader relights with normal maps and cel shading.
@@ -1797,6 +1796,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         memset(d->ldir, 0, sizeof(d->ldir));
         memset(d->lcol, 0, sizeof(d->lcol));
         memset(d->view, 0, sizeof(d->view));
+        d->cel = cel;
 
         if (v == nullptr) {
             return;
@@ -1964,8 +1964,10 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                     d->lcol[li][c] = mRsp->current_lights[keyLights[li]].l.col[c] / 255.0f;
                 }
             }
-            if (cel) {
+            if (needsView) {
                 ViewFrom(eye, mRsp->MP_matrix, d->pos, d->view);
+            }
+            if (cel) {
                 d->base.r = std::min(base[0], 255);
                 d->base.g = std::min(base[1], 255);
                 d->base.b = std::min(base[2], 255);
@@ -2072,13 +2074,13 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
 // Light and view directions in each vertex's tangent space (T along +u, B along +v of the diffuse UVs).
 // out[i] = [L0.xyz, L1.xyz, colour0.rgb, colour1.rgb]. The caller zero-fills both; they stay zero (no
 // effect) when the vertex is not lit, or when the triangle has no usable UV mapping and isn't cel shaded.
-// Returns true when the triangle is cel shaded; view is zero otherwise.
+// Returns true when the triangle is cel shaded.
 static bool ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12], float view[3][3]) {
     bool cel = true;
     for (int i = 0; i < 3; i++) {
         const float n2 = v[i]->nx * v[i]->nx + v[i]->ny * v[i]->ny + v[i]->nz * v[i]->nz;
         const float v2 = v[i]->view[0] * v[i]->view[0] + v[i]->view[1] * v[i]->view[1] + v[i]->view[2] * v[i]->view[2];
-        cel = cel && n2 >= 1e-4f && v2 > 0.5f;
+        cel = cel && v[i]->cel && n2 >= 1e-4f && v2 > 0.5f;
     }
     float e1[3], e2[3];
     for (int k = 0; k < 3; k++) {
@@ -2143,12 +2145,10 @@ static bool ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]
                 out[i][6 + li * 3 + c] = v[i]->lcol[li][c];
             }
         }
-        if (cel) {
-            const float* V = v[i]->view;
-            view[i][0] = V[0] * Tp[0] + V[1] * Tp[1] + V[2] * Tp[2];
-            view[i][1] = V[0] * Bp[0] + V[1] * Bp[1] + V[2] * Bp[2];
-            view[i][2] = V[0] * N[0] + V[1] * N[1] + V[2] * N[2];
-        }
+        const float* V = v[i]->view;
+        view[i][0] = V[0] * Tp[0] + V[1] * Tp[1] + V[2] * Tp[2];
+        view[i][1] = V[0] * Bp[0] + V[1] * Bp[1] + V[2] * Bp[2];
+        view[i][2] = V[0] * N[0] + V[1] * N[1] + V[2] * N[2];
     }
     return cel;
 }
@@ -2467,8 +2467,13 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     const bool write_normals = mShaderStack.empty() && numInputs >= 1 && mRapi->ShaderUsesNormals(prg);
     if (write_normals && usedTextures[0]) {
         const uint32_t normalTile = effective_tile[0];
-        ImportTextureNormal(normalTile, mRdp->texture_tile[normalTile].cms,
-                            mRdp->texture_tile[normalTile].cmt);
+        const auto& tile = mRdp->texture_tile[normalTile];
+        static const uint8_t flatNormal[] = { 128, 128, 255, 255 };
+        // Occlusion, roughness, metal; alpha is 255 minus glow. This one leaves a surface as the game drew it.
+        static const uint8_t flatMaterial[] = { 255, 255, 0, 255 };
+        ImportTextureMap(SHADER_NORMAL_TEXTURE, "_nrm", flatNormal, normalTile, tile.cms, tile.cmt, true);
+        ImportTextureMap(SHADER_MATERIAL_TEXTURE, "_orm", flatMaterial, normalTile, tile.cms, tile.cmt,
+                         GetShadingSettings().materials);
     }
 
     struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
@@ -2671,7 +2676,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             mBufVbo[mBufVboLen++] = ts_view[i][0];
             mBufVbo[mBufVboLen++] = ts_view[i][1];
             mBufVbo[mBufVboLen++] = ts_view[i][2];
-            mBufVbo[mBufVboLen++] = (float)shade_input;
+            mBufVbo[mBufVboLen++] = (float)(cel_shaded ? shade_input : -shade_input);
             for (int k = 0; k < 12; k++) {
                 mBufVbo[mBufVboLen++] = ts_lights[i][k];
             }
@@ -5547,8 +5552,8 @@ bool Interpreter::IsFrameReady() {
     return mWapi->IsFrameReady();
 }
 
-CelShadingSettings& GetCelShadingSettings() {
-    static CelShadingSettings sSettings;
+ShadingSettings& GetShadingSettings() {
+    static ShadingSettings sSettings;
     return sSettings;
 }
 

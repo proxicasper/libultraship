@@ -36,7 +36,7 @@ struct ShaderProgram {
     uint8_t numAttribs;
     GLint frameCountLocation;
     GLint noiseScaleLocation;
-    GLint celShadingLocation;
+    GLint shadingLocation;
     GLint prim_depth_location;
     GLint texture_width_location;
     GLint texture_height_location;

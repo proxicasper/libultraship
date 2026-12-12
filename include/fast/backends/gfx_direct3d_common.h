@@ -17,7 +17,7 @@ struct PerFrameCB {
     uint32_t noise_frame;
     float noise_scale;
     uint32_t padding[2]; // constant buffers must be multiples of 16 bytes in size
-    float cel_shading[8]; // see PackCelShading
+    float shading[8]; // see PackShading
 };
 
 struct PerDrawCB {

@@ -50,7 +50,7 @@
     @end
 
     @if(o_normals)
-        // Tangent space: towards the eye (zero when not cel shaded); w: which input is the lit vertex colour.
+        // Tangent space: towards the eye ; w: which input is the lit vertex colour, negative when not cel shaded.
         @{attr} vec4 aView;
         @{out} vec4 vView;
         @{update_floats(4)}
@@ -146,9 +146,10 @@
     @if(o_textures[0]) uniform sampler2D uTex0;
     @if(o_textures[1]) uniform sampler2D uTex1;
     @if(o_normals)
-        uniform vec4 uCelShading[2];
+        uniform vec4 uShading[2];
         @if(o_textures[0])
             uniform sampler2D uTexNormal0;
+            uniform sampler2D uTexMaterial0; // see materialShine
             uniform float uNormalStrength;
         @end
     @end
@@ -213,8 +214,8 @@
         #define frac fract
         #define saturate(x) clamp(x, 0.0, 1.0)
 
-// Cel shading. Every light falls in one flat band: fully lit up to a hard edge, then shadow.
-// This block is the same text in the OpenGL, DirectX and Metal shaders.
+// Cel shading: every light falls in one flat band: fully lit up to a hard edge, then shadow.
+// Up to the end of shading is the same text in the OpenGL, DirectX and Metal shaders.
 struct Relit {
     float3 shade; // replaces the vertex colour's light
     float3 glow;  // added to the finished colour
@@ -288,7 +289,53 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     r.glow += (sunA * hA + sunB * hB) * 0.2 * highlight;
     return r;
 }
-// End of cel shading.
+// Material maps: red occlusion, green roughness, blue metal, alpha 1 - glow.
+// One light's reflection: f0 is the colour of a surface seen head-on.
+float3 materialShine(float3 n, float3 v, float3 l, float3 color, float3 f0, float rough, float cel) {
+    float3 h = celUnit(l + v);
+    float nl = saturate(dot(n, l));
+    float nv = max(dot(n, v), 0.05);
+    float nh = saturate(dot(n, h));
+    float a = lerp(max(rough * rough, 0.03), 0.22 + 0.5 * rough, cel); // drawn shapes are broad
+    float peak = a * a / (nh * nh * (a * a - 1.0) + 1.0); // 1 in the middle of the reflection
+    float spread = 0.5 / (nl * (nv * (1.0 - a) + a) + nv * (nl * (1.0 - a) + a));
+    float edge = pow(1.0 - saturate(dot(v, h)), 5.0);
+    float3 smoothShine = (f0 + (1.0 - f0) * edge) * min(peak * peak / (a * a) * spread * nl, 4.0);
+    // Cel shaded: a bright shape inside a dimmer one.
+    float shape = smoothstep(0.42, 0.5, peak) + 0.4 * smoothstep(0.12, 0.17, peak);
+    float3 flatShine = sqrt(f0) * shape * (1.0 - 0.8 * rough) * smoothstep(0.0, 0.05, nl);
+    return color * lerp(smoothShine, flatShine, cel);
+}
+
+// texel: the finished colour; shade: the light in it; ambient: the part that comes from all around.
+float3 materialColor(float3 texel, float3 shade, float3 ambient, float3 n, float3 view, float3 la, float3 lb,
+                     float3 ca, float3 cb, float4 map, float shine, float cel) {
+    float3 v = celUnit(view);
+    float3 a = celUnit(la);
+    float3 b = celUnit(lb);
+    float rough = map.g;
+    float metal = map.b;
+    float3 albedo = saturate(texel / max(shade, float3(0.05, 0.05, 0.05)));
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metal);
+    float gloss = saturate((1.0 - rough) * 10.0 + metal); // fully rough and not metal: nothing to add
+    float3 reflected = materialShine(n, v, a, ca, f0, rough, cel) + materialShine(n, v, b, cb, f0, rough, cel);
+
+    // The surroundings, brighter towards each light, as far as the surface mirrors them.
+    float nv = saturate(dot(n, v));
+    float3 r = 2.0 * dot(n, v) * n - v;
+    float towardsA = 0.5 + 0.5 * dot(r, a);
+    float towardsB = 0.5 + 0.5 * dot(r, b);
+    towardsA = lerp(towardsA * towardsA, 0.5 * smoothstep(0.55, 0.57, towardsA) + 0.6 * smoothstep(0.8, 0.82, towardsA), cel);
+    towardsB = lerp(towardsB * towardsB, 0.5 * smoothstep(0.55, 0.57, towardsB) + 0.6 * smoothstep(0.8, 0.82, towardsB), cel);
+    float3 around = (ambient + 0.6 * (ca * towardsA + cb * towardsB)) * map.r;
+    float4 k = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+    float k2 = min(k.x * k.x, exp2(-9.28 * nv)) * k.x + k.y;
+    reflected += around * (f0 * (k.z - 1.04 * k2) + (k.w + 1.04 * k2));
+
+    float3 lit = texel * (1.0 - 0.85 * metal) + reflected * gloss * shine;
+    return saturate(lerp(lit, albedo, 1.0 - map.a));
+}
+// End of shading.
     @end
 
     void main() {
@@ -340,9 +387,11 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
                 bumpN.xy *= uNormalStrength;
                 bumpN = normalize(bumpN);
                 float strokes = celStrokes(vTexCoord0, length(fwidth(vTexCoord0)));
+                vec4 materialMap = texture(uTexMaterial0, vTexCoordAdj0);
             @else
                 vec3 bumpN = vec3(0.0, 0.0, 1.0);
                 float strokes = 0.5;
+                vec4 materialMap = vec4(1.0, 1.0, 0.0, 1.0);
             @end
             vec3 vertexShade = vec3(1.0);
             @for(i in 0..o_inputs)
@@ -351,18 +400,22 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
                 @else
                     vec3 cInput@{i + 1} = vInput@{i + 1};
                 @end
-                if (abs(vView.w - float(@{i + 1})) < 0.5) vertexShade = vInput@{i + 1}.rgb;
+                if (abs(abs(vView.w) - float(@{i + 1})) < 0.5) vertexShade = vInput@{i + 1}.rgb;
             @end
             Relit relit = celShade(vertexShade, bumpN, vView.xyz, vLightA, vLightB, vColA, vColB, strokes,
-                                   uCelShading[0], uCelShading[1].x);
-            if (dot(vView.xyz, vView.xyz) < 0.0001) {
+                                   uShading[0], uShading[1].x);
+            vec3 ambientLight = vertexShade;
+            if (vView.w <= 0.0) {
+                ambientLight = max(vertexShade - vColA * max(vLightA.z, 0.0) - vColB * max(vLightB.z, 0.0), 0.0);
                 // Not cel shaded: the vertex colour, plus the difference the normal map makes to both lights.
                 relit.shade = clamp(vertexShade + vColA * (max(dot(bumpN, vLightA), 0.0) - max(vLightA.z, 0.0))
                                                 + vColB * (max(dot(bumpN, vLightB), 0.0) - max(vLightB.z, 0.0)), 0.0, 1.0);
                 relit.glow = vec3(0.0);
             }
+            relit.shade = max(relit.shade - ambientLight * (1.0 - materialMap.r), 0.0);
+            relit.glow *= 1.0 - materialMap.b;
             @for(i in 0..o_inputs)
-                if (abs(vView.w - float(@{i + 1})) < 0.5) cInput@{i + 1}.rgb = relit.shade;
+                if (abs(abs(vView.w) - float(@{i + 1})) < 0.5) cInput@{i + 1}.rgb = relit.shade;
                 #define vInput@{i + 1} cInput@{i + 1}
             @end
         @end
@@ -415,6 +468,10 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
         // TODO discard if alpha is 0?
 
         @if(o_normals)
+            if (dot(vView.xyz, vView.xyz) > 0.0001 && materialMap != vec4(1.0, 1.0, 0.0, 1.0)) {
+                texel.rgb = materialColor(texel.rgb, relit.shade, ambientLight, bumpN, vView.xyz, vLightA, vLightB, vColA,
+                                          vColB, materialMap, uShading[1].y, vView.w > 0.0 ? 1.0 : 0.0);
+            }
             texel.rgb = clamp(texel.rgb + relit.glow, 0.0, 1.0);
         @end
 

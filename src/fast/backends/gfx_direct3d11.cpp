@@ -43,7 +43,7 @@
 #include "nlohmann/json.hpp"
 
 #include "fast/Fast3dWindow.h"
-#include "fast/CelShading.h"
+#include "fast/Shading.h"
 
 #define DEBUG_D3D 0
 
@@ -539,6 +539,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     prg->usedTextures[5] = cc_features.used_blend[1];
     prg->usesNormals = uses_normals;
     prg->usedTextures[SHADER_NORMAL_TEXTURE] = uses_normals && cc_features.usedTextures[0];
+    prg->usedTextures[SHADER_MATERIAL_TEXTURE] = prg->usedTextures[SHADER_NORMAL_TEXTURE];
 
     return (struct ShaderProgram*)(mShaderProgram = prg);
 }
@@ -966,7 +967,7 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
 
     D3D11_MAPPED_SUBRESOURCE ms;
     ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
-    PackCelShading(GetCelShadingSettings(), mPerFrameCbData.cel_shading);
+    PackShading(GetShadingSettings(), mPerFrameCbData.shading);
     mContext->Map(mPerFrameCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms);
     memcpy(ms.pData, &mPerFrameCbData, sizeof(PerFrameCB));
     mContext->Unmap(mPerFrameCb.Get(), 0);

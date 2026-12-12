@@ -25,7 +25,7 @@
 #include "ship/Context.h"
 #include "ship/resource/factory/ShaderFactory.h"
 #include "fast/interpreter.h"
-#include "fast/CelShading.h"
+#include "fast/Shading.h"
 #include "ship/config/ConsoleVariable.h"
 
 namespace Fast {
@@ -60,10 +60,10 @@ static void VertexArraySetAttribs(ShaderProgram* prg) {
 void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
     glUniform1i(prg->frameCountLocation, mFrameCount);
     glUniform1f(prg->noiseScaleLocation, mCurrentNoiseScale);
-    if (prg->celShadingLocation >= 0) {
+    if (prg->shadingLocation >= 0) {
         float cel[8];
-        PackCelShading(GetCelShadingSettings(), cel);
-        glUniform4fv(prg->celShadingLocation, 2, cel);
+        PackShading(GetShadingSettings(), cel);
+        glUniform4fv(prg->shadingLocation, 2, cel);
     }
 }
 
@@ -520,13 +520,14 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     prg->usedTextures[5] = cc_features.used_blend[1];
     prg->usesNormals = CCFeaturesUseNormals(cc_features);
     prg->usedTextures[SHADER_NORMAL_TEXTURE] = prg->usesNormals && cc_features.usedTextures[0];
+    prg->usedTextures[SHADER_MATERIAL_TEXTURE] = prg->usedTextures[SHADER_NORMAL_TEXTURE];
     prg->numFloats = numFloats;
     prg->numAttribs = cnt;
 
     prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");
     prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
     prg->prim_depth_location = glGetUniformLocation(shader_program, "prim_depth");
-    prg->celShadingLocation = glGetUniformLocation(shader_program, "uCelShading");
+    prg->shadingLocation = glGetUniformLocation(shader_program, "uShading");
     prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");
     prg->texture_height_location = glGetUniformLocation(shader_program, "texture_height");
     prg->texture_filtering_location = glGetUniformLocation(shader_program, "texture_filtering");
@@ -560,6 +561,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     if (prg->usedTextures[SHADER_NORMAL_TEXTURE]) {
         GLint sampler_location = glGetUniformLocation(shader_program, "uTexNormal0");
         glUniform1i(sampler_location, SHADER_NORMAL_TEXTURE);
+        glUniform1i(glGetUniformLocation(shader_program, "uTexMaterial0"), SHADER_MATERIAL_TEXTURE);
         GLint strength_location = glGetUniformLocation(shader_program, "uNormalStrength");
         if (strength_location >= 0) {
             glUniform1f(strength_location, 1.0f);

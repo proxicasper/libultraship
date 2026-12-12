@@ -39,7 +39,7 @@
 #include "ship/config/ConsoleVariable.h"
 
 #include "fast/Fast3dWindow.h"
-#include "fast/CelShading.h"
+#include "fast/Shading.h"
 
 #define ARRAY_COUNT(arr) (int32_t)(sizeof(arr) / sizeof(arr[0]))
 
@@ -271,6 +271,7 @@ struct ShaderProgram* GfxRenderingAPIMetal::CreateAndLoadNewShader(uint64_t shad
     prg->usedTextures[5] = cc_features.used_blend[1];
     prg->usesNormals = CCFeaturesUseNormals(cc_features);
     prg->usedTextures[SHADER_NORMAL_TEXTURE] = prg->usesNormals && cc_features.usedTextures[0];
+    prg->usedTextures[SHADER_MATERIAL_TEXTURE] = prg->usedTextures[SHADER_NORMAL_TEXTURE];
     prg->numInputs = cc_features.numInputs;
     prg->numFloats = numFloats;
 
@@ -918,7 +919,7 @@ void GfxRenderingAPIMetal::StartDrawToFramebuffer(int fb_id, float noise_scale) 
         mFrameUniforms.noiseScale = 1.0f / noise_scale;
     }
 
-    PackCelShading(GetCelShadingSettings(), (float*)mFrameUniforms.celShading);
+    PackShading(GetShadingSettings(), (float*)mFrameUniforms.shading);
     memcpy(mFrameUniformBuffer->contents(), &mFrameUniforms, sizeof(FrameUniforms));
 }
 
