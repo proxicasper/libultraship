@@ -25,6 +25,7 @@
 #include "ship/Context.h"
 #include "ship/resource/factory/ShaderFactory.h"
 #include "fast/interpreter.h"
+#include "fast/CelShading.h"
 #include "ship/config/ConsoleVariable.h"
 
 namespace Fast {
@@ -59,6 +60,11 @@ static void VertexArraySetAttribs(ShaderProgram* prg) {
 void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
     glUniform1i(prg->frameCountLocation, mFrameCount);
     glUniform1f(prg->noiseScaleLocation, mCurrentNoiseScale);
+    if (prg->celShadingLocation >= 0) {
+        float cel[8];
+        PackCelShading(GetCelShadingSettings(), cel);
+        glUniform4fv(prg->celShadingLocation, 2, cel);
+    }
 }
 
 void GfxRenderingAPIOGL::SetPerDrawUniforms() {
@@ -494,8 +500,8 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     }
 
     if (CCFeaturesUseNormals(cc_features)) {
-        prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aNormal");
-        prg->attribSizes[cnt] = 3;
+        prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aView");
+        prg->attribSizes[cnt] = 4;
         ++cnt;
         for (const char* nm : { "aLightA", "aLightB", "aColA", "aColB" }) {
             prg->attribLocations[cnt] = glGetAttribLocation(shader_program, nm);
@@ -520,6 +526,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");
     prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
     prg->prim_depth_location = glGetUniformLocation(shader_program, "prim_depth");
+    prg->celShadingLocation = glGetUniformLocation(shader_program, "uCelShading");
     prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");
     prg->texture_height_location = glGetUniformLocation(shader_program, "texture_height");
     prg->texture_filtering_location = glGetUniformLocation(shader_program, "texture_filtering");

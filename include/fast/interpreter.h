@@ -128,8 +128,9 @@ struct CCFeatures {
 
 void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeatures* cc_features);
 
-// Normal mapping adds five 3-float vertex attributes (normal, two tangent-space light
-// directions, two light colours) after the colour inputs. It is used by the default shader
+// Normal mapping and cel shading add five vertex attributes after the colour inputs: the view
+// direction (with which input is the lit vertex colour), two light directions, all in tangent
+// space, and two light colours. It is used by the default shader
 // for lit-capable draws only, and only while the shader stays within 16 vertex attributes,
 // the minimum every OpenGL and Direct3D 11 driver supports.
 inline bool CCFeaturesUseNormals(const CCFeatures& cc_features) {
@@ -238,8 +239,10 @@ struct LoadedVertex {
     struct RGBA color;
     float nx, ny, nz; // model-space normal, zero when the vertex is not lit
     float pos[3];     // model-space position (lit vertices only)
-    float ldir[2][3]; // directional lights 0 and 1: direction towards the light, model space
+    float ldir[2][3]; // the two brightest directional lights: direction towards the light, model space
     float lcol[2][3]; // their colours, 0..1
+    float view[3];    // unit vector towards the eye, model space; zero when the vertex isn't cel shaded
+    RGBA base;        // the colour without those two lights, for cel shading to add its own
     uint8_t clip_rej;
 };
 

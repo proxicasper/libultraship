@@ -50,9 +50,10 @@
     @end
 
     @if(o_normals)
-        @{attr} vec3 aNormal;
-        @{out} vec3 vNormal;
-        @{update_floats(3)}
+        // Tangent space: towards the eye (zero when not cel shaded); w: which input is the lit vertex colour.
+        @{attr} vec4 aView;
+        @{out} vec4 vView;
+        @{update_floats(4)}
         @{attr} vec3 aLightA;
         @{out} vec3 vLightA;
         @{update_floats(3)}
@@ -92,7 +93,7 @@
             vInput@{i + 1} = aInput@{i + 1};
         @end
         @if(o_normals)
-            vNormal = aNormal;
+            vView = aView;
             vLightA = aLightA;
             vLightB = aLightB;
             vColA = aColA;
@@ -135,11 +136,7 @@
     @end
 
     @if(o_normals)
-        @{attr} vec3 vNormal;
-        const bool kBumpTest = false;
-        const bool kFlipGreen = false;
-        const bool kNormalDebug = false;
-        const bool kLightDebug = false;
+        @{attr} vec4 vView;
         @{attr} vec3 vLightA;
         @{attr} vec3 vLightB;
         @{attr} vec3 vColA;
@@ -149,6 +146,7 @@
     @if(o_textures[0]) uniform sampler2D uTex0;
     @if(o_textures[1]) uniform sampler2D uTex1;
     @if(o_normals)
+        uniform vec4 uCelShading[2];
         @if(o_textures[0])
             uniform sampler2D uTexNormal0;
             uniform float uNormalStrength;
@@ -207,6 +205,92 @@
 
     #define TEX_SIZE(tex) vec2(texture_width[tex], texture_height[tex])
 
+    @if(o_normals)
+        #define float2 vec2
+        #define float3 vec3
+        #define float4 vec4
+        #define lerp mix
+        #define frac fract
+        #define saturate(x) clamp(x, 0.0, 1.0)
+
+// Cel shading. Every light falls in one flat band: fully lit up to a hard edge, then shadow.
+// This block is the same text in the OpenGL, DirectX and Metal shaders.
+struct Relit {
+    float3 shade; // replaces the vertex colour's light
+    float3 glow;  // added to the finished colour
+};
+
+float celHash(float i) {
+    return frac(sin((i - 289.0 * floor(i / 289.0)) * 12.9898) * 43758.5453);
+}
+
+// Brush strokes of uneven width and strength, 0..1, across one direction of the texture.
+float celStrokes(float2 uv, float width) {
+    float t = dot(uv, float2(0.866, 0.5)) * 28.0;
+    float i = floor(t);
+    float f = t - i;
+    float stroke = lerp(celHash(i), celHash(i + 1.0), f * f * (3.0 - 2.0 * f));
+    return lerp(stroke, 0.5, saturate(width * 28.0 - 0.5)); // too fine to see: the average
+}
+
+float3 celUnit(float3 v) {
+    return v / max(length(v), 0.0001);
+}
+
+// base: light without lights a and b. n, view, la, lb: tangent space. ca, cb: the lights' colours.
+// p: edge, softness, shadow, rim.
+Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 ca, float3 cb, float strokes,
+               float4 p, float highlight) {
+    float3 v = celUnit(view);
+    float3 a = celUnit(la);
+    float3 b = celUnit(lb);
+    float lumA = dot(ca, float3(0.299, 0.587, 0.114));
+    float lumB = dot(cb, float3(0.299, 0.587, 0.114));
+    float share = lumA / max(lumA + lumB, 0.0001);
+    // The stronger light gets the hard edge and the weaker one stays smooth; equal lights share it.
+    float keyA = smoothstep(0.35, 0.6, share);
+    float keyB = smoothstep(0.35, 0.6, 1.0 - share);
+    float dA = dot(n, a);
+    float dB = dot(n, b);
+    float softA = p.y + 0.75 * fwidth(dA);
+    float softB = p.y + 0.75 * fwidth(dB);
+    float bandA = smoothstep(p.x - softA, p.x + softA, dA) * saturate(lumA * 1000.0);
+    float bandB = smoothstep(p.x - softB, p.x + softB, dB) * saturate(lumB * 1000.0);
+    float lit = max(bandA * keyA, bandB * keyB);
+
+    // Outlines: surfaces turned well away from the eye.
+    float facing = 1.0 - abs(dot(n, v));
+    float facingWidth = fwidth(facing) + 0.01;
+    float outline = smoothstep(0.7 - facingWidth, 0.7 + facingWidth, facing);
+    // Looking towards a light: how much of it comes from behind the model.
+    float behindA = saturate(-dot(v, a));
+    float behindB = saturate(-dot(v, b));
+    float backA = saturate(1.0 - bandA - max(-dA, 0.0)) * facing * behindA;
+    float backB = saturate(1.0 - bandB - max(-dB, 0.0)) * facing * behindB;
+    float back = max(smoothstep(0.17, 0.23, backA) * keyA, smoothstep(0.17, 0.23, backB) * keyB);
+
+    Relit r;
+    r.shade = base * (1.0 - p.z * (1.0 - lit)) + ca * lerp(max(dA, 0.0), bandA * 0.9, keyA) +
+              cb * lerp(max(dB, 0.0), bandB * 0.9, keyB);
+    r.shade = saturate(r.shade * (1.0 + 2.0 * p.w * back));
+
+    float3 sunA = ca * bandA * keyA;
+    float3 sunB = cb * bandB * keyB;
+    r.glow = (sunA + sunB) * 0.5 * p.w * outline;
+    r.glow += (ca * behindA + cb * behindB) * 0.05 * p.w * outline * (1.0 - lit);
+
+    // Highlights, where a surface mirrors the light towards the eye, broken up into strokes.
+    float nv = dot(n, v);
+    float sA = saturate(2.0 * nv * dA - dot(v, a)) * strokes * 0.6;
+    float sB = saturate(2.0 * nv * dB - dot(v, b)) * strokes * 0.6;
+    float hA = saturate(5.0 * sA - 1.0) + 0.35 * saturate(7.5 * sA - 0.5);
+    float hB = saturate(5.0 * sB - 1.0) + 0.35 * saturate(7.5 * sB - 0.5);
+    r.glow += (sunA * hA + sunB * hB) * 0.2 * highlight;
+    return r;
+}
+// End of cel shading.
+    @end
+
     void main() {
         @for(i in 0..2)
             @if(o_textures[i])
@@ -246,6 +330,40 @@
 
                     texVal@{i} = mix(texVal@{i}, blendVal@{i}, maskVal@{i}.a);
                 @end
+            @end
+        @end
+
+        @if(o_normals)
+            // Relight the vertex colour before the combiner uses it.
+            @if(o_textures[0])
+                vec3 bumpN = texture(uTexNormal0, vTexCoordAdj0).rgb * 2.0 - 1.0;
+                bumpN.xy *= uNormalStrength;
+                bumpN = normalize(bumpN);
+                float strokes = celStrokes(vTexCoord0, length(fwidth(vTexCoord0)));
+            @else
+                vec3 bumpN = vec3(0.0, 0.0, 1.0);
+                float strokes = 0.5;
+            @end
+            vec3 vertexShade = vec3(1.0);
+            @for(i in 0..o_inputs)
+                @if(o_alpha)
+                    vec4 cInput@{i + 1} = vInput@{i + 1};
+                @else
+                    vec3 cInput@{i + 1} = vInput@{i + 1};
+                @end
+                if (abs(vView.w - float(@{i + 1})) < 0.5) vertexShade = vInput@{i + 1}.rgb;
+            @end
+            Relit relit = celShade(vertexShade, bumpN, vView.xyz, vLightA, vLightB, vColA, vColB, strokes,
+                                   uCelShading[0], uCelShading[1].x);
+            if (dot(vView.xyz, vView.xyz) < 0.0001) {
+                // Not cel shaded: the vertex colour, plus the difference the normal map makes to both lights.
+                relit.shade = clamp(vertexShade + vColA * (max(dot(bumpN, vLightA), 0.0) - max(vLightA.z, 0.0))
+                                                + vColB * (max(dot(bumpN, vLightB), 0.0) - max(vLightB.z, 0.0)), 0.0, 1.0);
+                relit.glow = vec3(0.0);
+            }
+            @for(i in 0..o_inputs)
+                if (abs(vView.w - float(@{i + 1})) < 0.5) cInput@{i + 1}.rgb = relit.shade;
+                #define vInput@{i + 1} cInput@{i + 1}
             @end
         @end
 
@@ -297,24 +415,7 @@
         // TODO discard if alpha is 0?
 
         @if(o_normals)
-            @if(o_textures[0])
-                vec3 bumpN;
-                if (kBumpTest) {
-                    float bu = vTexCoord0.x * 25.13274;
-                    float bv = vTexCoord0.y * 25.13274;
-                    bumpN = normalize(vec3(-cos(bu) * sin(bv) * 0.8, -sin(bu) * cos(bv) * 0.8, 1.0));
-                } else {
-                    bumpN = texture(uTexNormal0, vTexCoordAdj0).rgb * 2.0 - 1.0;
-                    if (kFlipGreen) bumpN.y = -bumpN.y;
-                    bumpN.xy *= uNormalStrength;
-                    bumpN = normalize(bumpN);
-                }
-                vec3 litShade = vInput1.rgb;
-                vec3 dShade = vColA * (max(dot(bumpN, vLightA), 0.0) - max(vLightA.z, 0.0))
-                            + vColB * (max(dot(bumpN, vLightB), 0.0) - max(vLightB.z, 0.0));
-                litShade = clamp(vInput1.rgb + dShade, 0.0, 1.0);
-                texel.rgb = clamp(texel.rgb * clamp(litShade / max(vInput1.rgb, vec3(0.02)), 0.5, 2.0), 0.0, 1.0);
-            @end
+            texel.rgb = clamp(texel.rgb + relit.glow, 0.0, 1.0);
         @end
 
         @if(o_fog)
@@ -337,15 +438,6 @@
             float intensity = (texel.r + texel.g + texel.b) / 3.0;
             vec3 new_texel = vGrayscaleColor.rgb * intensity;
             texel.rgb = mix(texel.rgb, new_texel, vGrayscaleColor.a);
-        @end
-
-        @if(o_normals)
-            if (kNormalDebug && dot(vNormal, vNormal) > 0.0001) {
-                texel.rgb = normalize(vNormal) * 0.5 + 0.5;
-            }
-            if (kLightDebug && dot(vColA, vColA) > 0.0001) {
-                texel.rgb = normalize(vLightA) * 0.5 + 0.5;
-            }
         @end
 
         @if(o_alpha)

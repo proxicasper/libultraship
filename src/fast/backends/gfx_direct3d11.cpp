@@ -43,6 +43,7 @@
 #include "nlohmann/json.hpp"
 
 #include "fast/Fast3dWindow.h"
+#include "fast/CelShading.h"
 
 #define DEBUG_D3D 0
 
@@ -486,13 +487,15 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     }
     const bool uses_normals = CCFeaturesUseNormals(cc_features);
     if (uses_normals) {
-        // Same order as the interpreter writes them: normal, light directions 0/1, light colours 0/1.
+        // Same order as the interpreter writes them: view direction, light directions 0/1, light colours 0/1.
         const struct {
             const char* name;
             UINT index;
-        } normal_elements[] = { { "NORMAL", 0 }, { "LIGHTDIR", 0 }, { "LIGHTDIR", 1 }, { "LIGHTCOL", 0 }, { "LIGHTCOL", 1 } };
+        } normal_elements[] = { { "VIEWDIR", 0 }, { "LIGHTDIR", 0 }, { "LIGHTDIR", 1 }, { "LIGHTCOL", 0 }, { "LIGHTCOL", 1 } };
         for (const auto& element : normal_elements) {
-            ied[ied_index++] = { element.name, element.index, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+            const DXGI_FORMAT format = &element == normal_elements ? DXGI_FORMAT_R32G32B32A32_FLOAT // view has a w
+                                                                   : DXGI_FORMAT_R32G32B32_FLOAT;
+            ied[ied_index++] = { element.name, element.index, format, 0,
                                  D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
         }
     }
@@ -963,6 +966,7 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
 
     D3D11_MAPPED_SUBRESOURCE ms;
     ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
+    PackCelShading(GetCelShadingSettings(), mPerFrameCbData.cel_shading);
     mContext->Map(mPerFrameCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms);
     memcpy(ms.pData, &mPerFrameCbData, sizeof(PerFrameCB));
     mContext->Unmap(mPerFrameCb.Get(), 0);

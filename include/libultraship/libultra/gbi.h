@@ -378,6 +378,7 @@
  */
 #define G_EX_INVERT_CULLING 0x00000001
 #define G_EX_ALWAYS_EXECUTE_BRANCH 0x00000002
+#define G_EX_SCENERY 0x00000004 // drawing a room: cel shading leaves it alone unless asked
 
 /* Need these defined for Sprite Microcode */
 #ifdef _LANGUAGE_ASSEMBLY

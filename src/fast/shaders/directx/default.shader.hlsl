@@ -47,8 +47,9 @@ float4 grayscale : GRAYSCALE;
     @end
 @end
 @if(o_normals)
-    // The vertex normal is only read by the vertex stage; it still takes 3 floats of the vertex.
-    @{update_floats(3)}
+    // Tangent space: towards the eye (zero when not cel shaded); w: which input is the lit vertex colour.
+    float4 view : VIEWDIR;
+    @{update_floats(4)}
     float3 lightA : LIGHTDIR0;
     @{update_floats(3)}
     float3 lightB : LIGHTDIR1;
@@ -87,6 +88,8 @@ float4 grayscale : GRAYSCALE;
 cbuffer PerFrameCB : register(b0) {
     uint noise_frame;
     float noise_scale;
+    float2 _frame_pad;
+    float4 cel_shading[2];
 }
 
 float random(in float3 value) {
@@ -156,7 +159,7 @@ PSInput VSMain(
     @end
 @end
 @if(o_normals)
-    , float3 normal : NORMAL
+    , float4 view : VIEWDIR
     , float3 lightA : LIGHTDIR0
     , float3 lightB : LIGHTDIR1
     , float3 colA : LIGHTCOL0
@@ -197,6 +200,7 @@ PSInput VSMain(
     @end
 
     @if(o_normals)
+        result.view = view;
         result.lightA = lightA;
         result.lightB = lightB;
         result.colA = colA;
@@ -228,6 +232,85 @@ struct PSOutput {
     float depth : SV_Depth;
     @end
 };
+
+@if(o_normals)
+// Cel shading. Every light falls in one flat band: fully lit up to a hard edge, then shadow.
+// This block is the same text in the OpenGL, DirectX and Metal shaders.
+struct Relit {
+    float3 shade; // replaces the vertex colour's light
+    float3 glow;  // added to the finished colour
+};
+
+float celHash(float i) {
+    return frac(sin((i - 289.0 * floor(i / 289.0)) * 12.9898) * 43758.5453);
+}
+
+// Brush strokes of uneven width and strength, 0..1, across one direction of the texture.
+float celStrokes(float2 uv, float width) {
+    float t = dot(uv, float2(0.866, 0.5)) * 28.0;
+    float i = floor(t);
+    float f = t - i;
+    float stroke = lerp(celHash(i), celHash(i + 1.0), f * f * (3.0 - 2.0 * f));
+    return lerp(stroke, 0.5, saturate(width * 28.0 - 0.5)); // too fine to see: the average
+}
+
+float3 celUnit(float3 v) {
+    return v / max(length(v), 0.0001);
+}
+
+// base: light without lights a and b. n, view, la, lb: tangent space. ca, cb: the lights' colours.
+// p: edge, softness, shadow, rim.
+Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 ca, float3 cb, float strokes,
+               float4 p, float highlight) {
+    float3 v = celUnit(view);
+    float3 a = celUnit(la);
+    float3 b = celUnit(lb);
+    float lumA = dot(ca, float3(0.299, 0.587, 0.114));
+    float lumB = dot(cb, float3(0.299, 0.587, 0.114));
+    float share = lumA / max(lumA + lumB, 0.0001);
+    // The stronger light gets the hard edge and the weaker one stays smooth; equal lights share it.
+    float keyA = smoothstep(0.35, 0.6, share);
+    float keyB = smoothstep(0.35, 0.6, 1.0 - share);
+    float dA = dot(n, a);
+    float dB = dot(n, b);
+    float softA = p.y + 0.75 * fwidth(dA);
+    float softB = p.y + 0.75 * fwidth(dB);
+    float bandA = smoothstep(p.x - softA, p.x + softA, dA) * saturate(lumA * 1000.0);
+    float bandB = smoothstep(p.x - softB, p.x + softB, dB) * saturate(lumB * 1000.0);
+    float lit = max(bandA * keyA, bandB * keyB);
+
+    // Outlines: surfaces turned well away from the eye.
+    float facing = 1.0 - abs(dot(n, v));
+    float facingWidth = fwidth(facing) + 0.01;
+    float outline = smoothstep(0.7 - facingWidth, 0.7 + facingWidth, facing);
+    // Looking towards a light: how much of it comes from behind the model.
+    float behindA = saturate(-dot(v, a));
+    float behindB = saturate(-dot(v, b));
+    float backA = saturate(1.0 - bandA - max(-dA, 0.0)) * facing * behindA;
+    float backB = saturate(1.0 - bandB - max(-dB, 0.0)) * facing * behindB;
+    float back = max(smoothstep(0.17, 0.23, backA) * keyA, smoothstep(0.17, 0.23, backB) * keyB);
+
+    Relit r;
+    r.shade = base * (1.0 - p.z * (1.0 - lit)) + ca * lerp(max(dA, 0.0), bandA * 0.9, keyA) +
+              cb * lerp(max(dB, 0.0), bandB * 0.9, keyB);
+    r.shade = saturate(r.shade * (1.0 + 2.0 * p.w * back));
+
+    float3 sunA = ca * bandA * keyA;
+    float3 sunB = cb * bandB * keyB;
+    r.glow = (sunA + sunB) * 0.5 * p.w * outline;
+    r.glow += (ca * behindA + cb * behindB) * 0.05 * p.w * outline * (1.0 - lit);
+
+    // Highlights, where a surface mirrors the light towards the eye, broken up into strokes.
+    float nv = dot(n, v);
+    float sA = saturate(2.0 * nv * dA - dot(v, a)) * strokes * 0.6;
+    float sB = saturate(2.0 * nv * dB - dot(v, b)) * strokes * 0.6;
+    float hA = saturate(5.0 * sA - 1.0) + 0.35 * saturate(7.5 * sA - 0.5);
+    float hB = saturate(5.0 * sB - 1.0) + 0.35 * saturate(7.5 * sB - 0.5);
+    r.glow += (sunA * hA + sunB * hB) * 0.2 * highlight;
+    return r;
+}
+// End of cel shading.
+@end
 
 PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     @for(i in 0..2)
@@ -290,6 +373,35 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         @end
     @end
 
+    @if(o_normals)
+        // Relight the vertex colour before the combiner uses it.
+        @if(o_textures[0])
+            float3 bumpN = g_textureNormal0.Sample(g_samplerNormal0, tc0).rgb * 2.0 - 1.0;
+            bumpN.xy *= kNormalStrength;
+            bumpN = normalize(bumpN);
+            float strokes = celStrokes(input.uv0, length(fwidth(input.uv0)));
+        @else
+            float3 bumpN = float3(0.0, 0.0, 1.0);
+            float strokes = 0.5;
+        @end
+        float3 vertexShade = float3(1.0, 1.0, 1.0);
+        @for(i in 0..o_inputs)
+            if (abs(input.view.w - float(@{i + 1})) < 0.5) vertexShade = input.input@{i + 1}.rgb;
+        @end
+        Relit relit = celShade(vertexShade, bumpN, input.view.xyz, input.lightA, input.lightB, input.colA, input.colB,
+                               strokes, cel_shading[0], cel_shading[1].x);
+        if (dot(input.view.xyz, input.view.xyz) < 0.0001) {
+            // Not cel shaded: the vertex colour, plus the difference the normal map makes to both lights.
+            relit.shade = saturate(vertexShade
+                + input.colA * (max(dot(bumpN, input.lightA), 0.0) - max(input.lightA.z, 0.0))
+                + input.colB * (max(dot(bumpN, input.lightB), 0.0) - max(input.lightB.z, 0.0)));
+            relit.glow = float3(0.0, 0.0, 0.0);
+        }
+        @for(i in 0..o_inputs)
+            if (abs(input.view.w - float(@{i + 1})) < 0.5) input.input@{i + 1}.rgb = relit.shade;
+        @end
+    @end
+
     @if(o_alpha) 
         float4 texel;
     @else
@@ -342,17 +454,7 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     // TODO discard if alpha is 0?
 
     @if(o_normals)
-        @if(o_textures[0])
-            // Re-light the texel with the normal map: add the difference between the bumped and
-            // the flat diffuse term of both directional lights to the vertex shade (input 1).
-            float3 bumpN = g_textureNormal0.Sample(g_samplerNormal0, tc0).rgb * 2.0 - 1.0;
-            bumpN.xy *= kNormalStrength;
-            bumpN = normalize(bumpN);
-            float3 dShade = input.colA * (max(dot(bumpN, input.lightA), 0.0) - max(input.lightA.z, 0.0))
-                          + input.colB * (max(dot(bumpN, input.lightB), 0.0) - max(input.lightB.z, 0.0));
-            float3 litShade = saturate(input.input1.rgb + dShade);
-            texel.rgb = saturate(texel.rgb * clamp(litShade / max(input.input1.rgb, float3(0.02, 0.02, 0.02)), 0.5, 2.0));
-        @end
+        texel.rgb = saturate(texel.rgb + relit.glow);
     @end
     @if(o_fog)
         @if(o_alpha)

@@ -118,6 +118,8 @@ struct FramebufferMetal {
 struct FrameUniforms {
     simd::int1 frameCount;
     simd::float1 noiseScale;
+    simd::float2 pad;
+    simd::float4 celShading[2]; // see PackCelShading
 };
 
 struct DrawUniforms {

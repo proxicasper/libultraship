@@ -33,6 +33,7 @@
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/PostFx.h"
+#include "fast/CelShading.h"
 #include <chrono>
 
 #include "ship/window/gui/Gui.h"
@@ -1691,6 +1692,43 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
     }
 }
 
+// The point every ray through the screen passes through (the eye), in model space, as a homogeneous
+// point; its w is 0 for an orthographic projection, where the eye is a direction.
+static void EyeInModelSpace(const float mp[4][4], double out[4]) {
+    static const int kColumns[3] = { 0, 1, 3 }; // clip x, y and w are all 0 there
+    for (int i = 0; i < 4; i++) {
+        double m[3][3];
+        for (int r = 0, row = 0; r < 4; r++) {
+            if (r == i) {
+                continue;
+            }
+            for (int c = 0; c < 3; c++) {
+                m[row][c] = mp[r][kColumns[c]];
+            }
+            row++;
+        }
+        const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+                           m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                           m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        out[i] = (i & 1) ? -det : det;
+    }
+}
+
+// Unit vector from a point towards the eye. Zero when the projection has no eye (degenerate).
+static void ViewFrom(const double eye[4], const float mp[4][4], const float pos[3], float out[3]) {
+    double v[3], len = 0.0, depth = 0.0;
+    for (int k = 0; k < 3; k++) {
+        v[k] = eye[k] - eye[3] * pos[k];
+        len += v[k] * v[k];
+        depth += v[k] * mp[k][2];
+    }
+    len = sqrt(len);
+    for (int k = 0; k < 3; k++) {
+        // Depth grows away from the eye, which settles the sign.
+        out[k] = len > 0.0 ? (float)(depth > 0.0 ? -v[k] / len : v[k] / len) : 0.0f;
+    }
+}
+
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
     // Blended vertices in this load: the registered array holding it, and this load's first index.
     const std::vector<VertexBlend>* blends = nullptr;
@@ -1720,6 +1758,34 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             }
         }
     }
+    const CelShadingSettings& celSettings = GetCelShadingSettings();
+    const bool cel = celSettings.enabled && (mRsp->geometry_mode & G_LIGHTING) != 0 &&
+                     (celSettings.scenery || (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0);
+    double eye[4];
+    if (cel) {
+        EyeInModelSpace(mRsp->MP_matrix, eye);
+    }
+    // The two brightest directional lights: those the shader relights with normal maps and cel shading.
+    int keyLights[2] = { -1, -1 };
+    if (mRsp->geometry_mode & G_LIGHTING) {
+        int keyLevels[2] = { 0, 0 };
+        for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
+            if ((mRsp->geometry_mode & G_LIGHTING_POSITIONAL) && (mRsp->current_lights[i].p.unk3 != 0)) {
+                continue;
+            }
+            const auto& col = mRsp->current_lights[i].l.col;
+            const int level = 299 * col[0] + 587 * col[1] + 114 * col[2];
+            if (level > keyLevels[0]) {
+                keyLevels[1] = keyLevels[0];
+                keyLights[1] = keyLights[0];
+                keyLevels[0] = level;
+                keyLights[0] = i;
+            } else if (level > keyLevels[1]) {
+                keyLevels[1] = level;
+                keyLights[1] = i;
+            }
+        }
+    }
     // Limb matrices (times P) already read in this load, by slot.
     std::unordered_map<uint16_t, std::array<float, 16>> skinMatrices;
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
@@ -1730,6 +1796,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         d->pos[0] = d->pos[1] = d->pos[2] = 0.0f;
         memset(d->ldir, 0, sizeof(d->ldir));
         memset(d->lcol, 0, sizeof(d->lcol));
+        memset(d->view, 0, sizeof(d->view));
 
         if (v == nullptr) {
             return;
@@ -1823,6 +1890,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             int r = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[0];
             int g = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[1];
             int b = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[2];
+            int base[3] = { r, g, b }; // the same sum without the two key lights
 
             for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
                 float intensity = 0;
@@ -1873,6 +1941,11 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                     r += intensity * mRsp->current_lights[i].l.col[0];
                     g += intensity * mRsp->current_lights[i].l.col[1];
                     b += intensity * mRsp->current_lights[i].l.col[2];
+                    if (i != keyLights[0] && i != keyLights[1]) {
+                        for (int c = 0; c < 3; c++) {
+                            base[c] += intensity * mRsp->current_lights[i].l.col[c];
+                        }
+                    }
                 }
             }
 
@@ -1882,14 +1955,20 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->pos[0] = v->ob[0];
             d->pos[1] = v->ob[1];
             d->pos[2] = v->ob[2];
-            for (int li = 0; li < 2 && li < mRsp->current_num_lights - 1; li++) {
-                if ((mRsp->geometry_mode & G_LIGHTING_POSITIONAL) && (mRsp->current_lights[li].p.unk3 != 0)) {
+            for (int li = 0; li < 2; li++) {
+                if (keyLights[li] < 0) {
                     continue;
                 }
                 for (int c = 0; c < 3; c++) {
-                    d->ldir[li][c] = mRsp->current_lights_coeffs[li][c];
-                    d->lcol[li][c] = mRsp->current_lights[li].l.col[c] / 255.0f;
+                    d->ldir[li][c] = mRsp->current_lights_coeffs[keyLights[li]][c];
+                    d->lcol[li][c] = mRsp->current_lights[keyLights[li]].l.col[c] / 255.0f;
                 }
+            }
+            if (cel) {
+                ViewFrom(eye, mRsp->MP_matrix, d->pos, d->view);
+                d->base.r = std::min(base[0], 255);
+                d->base.g = std::min(base[1], 255);
+                d->base.b = std::min(base[2], 255);
             }
             d->color.r = r > 255 ? 255 : r;
             d->color.g = g > 255 ? 255 : g;
@@ -1990,10 +2069,17 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     v->v = t;
 }
 
-// Light directions in each vertex's tangent space (T along +u, B along +v of the diffuse UVs).
-// out[i] = [L0.xyz, L1.xyz, colour0.rgb, colour1.rgb]. The caller zero-fills it; it stays zero (no effect)
-// when the triangle has no usable UV mapping or the vertex is not lit.
-static void ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]) {
+// Light and view directions in each vertex's tangent space (T along +u, B along +v of the diffuse UVs).
+// out[i] = [L0.xyz, L1.xyz, colour0.rgb, colour1.rgb]. The caller zero-fills both; they stay zero (no
+// effect) when the vertex is not lit, or when the triangle has no usable UV mapping and isn't cel shaded.
+// Returns true when the triangle is cel shaded; view is zero otherwise.
+static bool ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12], float view[3][3]) {
+    bool cel = true;
+    for (int i = 0; i < 3; i++) {
+        const float n2 = v[i]->nx * v[i]->nx + v[i]->ny * v[i]->ny + v[i]->nz * v[i]->nz;
+        const float v2 = v[i]->view[0] * v[i]->view[0] + v[i]->view[1] * v[i]->view[1] + v[i]->view[2] * v[i]->view[2];
+        cel = cel && n2 >= 1e-4f && v2 > 0.5f;
+    }
     float e1[3], e2[3];
     for (int k = 0; k < 3; k++) {
         e1[k] = v[1]->pos[k] - v[0]->pos[k];
@@ -2002,14 +2088,19 @@ static void ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]
     float du1 = (v[1]->u - v[0]->u) / 32.0f, dv1 = (v[1]->v - v[0]->v) / 32.0f;
     float du2 = (v[2]->u - v[0]->u) / 32.0f, dv2 = (v[2]->v - v[0]->v) / 32.0f;
     float det = du1 * dv2 - du2 * dv1;
-    if (fabsf(det) < 1e-6f) {
-        return;
-    }
-    float r = 1.0f / det;
     float T[3], B[3];
-    for (int k = 0; k < 3; k++) {
-        T[k] = (e1[k] * dv2 - e2[k] * dv1) * r;
-        B[k] = (e2[k] * du1 - e1[k] * du2) * r;
+    if (fabsf(det) >= 1e-6f) {
+        float r = 1.0f / det;
+        for (int k = 0; k < 3; k++) {
+            T[k] = (e1[k] * dv2 - e2[k] * dv1) * r;
+            B[k] = (e2[k] * du1 - e1[k] * du2) * r;
+        }
+    } else if (cel) {
+        // No UVs to follow: any directions along the triangle do, as there's no normal map to line up with.
+        memcpy(T, e1, sizeof(T));
+        memcpy(B, e2, sizeof(B));
+    } else {
+        return false;
     }
     for (int i = 0; i < 3; i++) {
         float N[3] = { v[i]->nx, v[i]->ny, v[i]->nz };
@@ -2024,7 +2115,15 @@ static void ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]
         float Tp[3] = { T[0] - N[0] * dnt, T[1] - N[1] * dnt, T[2] - N[2] * dnt };
         float tlen = sqrtf(Tp[0] * Tp[0] + Tp[1] * Tp[1] + Tp[2] * Tp[2]);
         if (tlen < 1e-6f) {
-            continue;
+            if (!cel) {
+                continue;
+            }
+            // T runs along the normal: use any direction across it.
+            const int axis = fabsf(N[0]) < 0.6f ? 0 : 1;
+            for (int k = 0; k < 3; k++) {
+                Tp[k] = (k == axis ? 1.0f : 0.0f) - N[k] * N[axis];
+            }
+            tlen = sqrtf(Tp[0] * Tp[0] + Tp[1] * Tp[1] + Tp[2] * Tp[2]);
         }
         for (int k = 0; k < 3; k++) {
             Tp[k] /= tlen;
@@ -2044,7 +2143,14 @@ static void ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]
                 out[i][6 + li * 3 + c] = v[i]->lcol[li][c];
             }
         }
+        if (cel) {
+            const float* V = v[i]->view;
+            view[i][0] = V[0] * Tp[0] + V[1] * Tp[1] + V[2] * Tp[2];
+            view[i][1] = V[0] * Bp[0] + V[1] * Bp[1] + V[2] * Bp[2];
+            view[i][2] = V[0] * N[0] + V[1] * N[1] + V[2] * N[2];
+        }
     }
+    return cel;
 }
 
 void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
@@ -2368,8 +2474,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
 
     float ts_lights[3][12] = {};
+    float ts_view[3][3] = {};
+    // Which of the combiner's inputs is the lit vertex colour, from 1; 0 when the material doesn't use it.
+    int shade_input = 0;
+    bool cel_shaded = false;
     if (write_normals && !is_rect) {
-        ComputeTangentSpaceLights(v_arr, ts_lights);
+        for (int j = 0; j < numInputs && shade_input == 0; j++) {
+            if (comb->shader_input_mapping[0][j] == G_CCMUX_SHADE) {
+                shade_input = j + 1;
+            }
+        }
+        if (shade_input != 0) {
+            cel_shaded = ComputeTangentSpaceLights(v_arr, ts_lights, ts_view);
+        }
     }
 
     for (int i = 0; i < 3; i++) {
@@ -2529,7 +2646,12 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                         color = &tmp;
                         break;
                 }
-                if (k == 0) {
+                if (k == 0 && cel_shaded && j + 1 == shade_input) {
+                    // The shader adds the two key lights itself.
+                    mBufVbo[mBufVboLen++] = v_arr[i]->base.r / 255.0f;
+                    mBufVbo[mBufVboLen++] = v_arr[i]->base.g / 255.0f;
+                    mBufVbo[mBufVboLen++] = v_arr[i]->base.b / 255.0f;
+                } else if (k == 0) {
                     mBufVbo[mBufVboLen++] = color->r / 255.0f;
                     mBufVbo[mBufVboLen++] = color->g / 255.0f;
                     mBufVbo[mBufVboLen++] = color->b / 255.0f;
@@ -2546,9 +2668,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         }
 
         if (write_normals) {
-            mBufVbo[mBufVboLen++] = is_rect ? 0.0f : v_arr[i]->nx;
-            mBufVbo[mBufVboLen++] = is_rect ? 0.0f : v_arr[i]->ny;
-            mBufVbo[mBufVboLen++] = is_rect ? 0.0f : v_arr[i]->nz;
+            mBufVbo[mBufVboLen++] = ts_view[i][0];
+            mBufVbo[mBufVboLen++] = ts_view[i][1];
+            mBufVbo[mBufVboLen++] = ts_view[i][2];
+            mBufVbo[mBufVboLen++] = (float)shade_input;
             for (int k = 0; k < 12; k++) {
                 mBufVbo[mBufVboLen++] = ts_lights[i][k];
             }
@@ -5422,6 +5545,11 @@ void Interpreter::HandleWindowEvents() {
 
 bool Interpreter::IsFrameReady() {
     return mWapi->IsFrameReady();
+}
+
+CelShadingSettings& GetCelShadingSettings() {
+    static CelShadingSettings sSettings;
+    return sSettings;
 }
 
 PostFxSettings& GetPostFxSettings() {

@@ -39,6 +39,7 @@
 #include "ship/config/ConsoleVariable.h"
 
 #include "fast/Fast3dWindow.h"
+#include "fast/CelShading.h"
 
 #define ARRAY_COUNT(arr) (int32_t)(sizeof(arr) / sizeof(arr[0]))
 
@@ -917,6 +918,7 @@ void GfxRenderingAPIMetal::StartDrawToFramebuffer(int fb_id, float noise_scale) 
         mFrameUniforms.noiseScale = 1.0f / noise_scale;
     }
 
+    PackCelShading(GetCelShadingSettings(), (float*)mFrameUniforms.celShading);
     memcpy(mFrameUniformBuffer->contents(), &mFrameUniforms, sizeof(FrameUniforms));
 }
 
