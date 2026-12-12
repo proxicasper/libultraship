@@ -12,6 +12,7 @@
 #include "ship/utils/StringHelper.h"
 #include <cstring>
 #include <fstream>
+#include <cctype>
 #include <cmath>
 #include <algorithm>
 #include <imgui_internal.h>
@@ -138,6 +139,48 @@ float GameOverlay::KernAdvance(ImFont* font, float size, unsigned int left, unsi
     }
     // Same scale ImGui rasterised the font at, then to the drawn size.
     return kern * stbtt_ScaleForPixelHeight(&info, font->FontSize) * (size / font->FontSize);
+}
+
+const std::vector<std::string>& GameOverlay::KernedPairs(const std::string& name) {
+    auto known = mKernedPairs.find(name);
+    if (known != mKernedPairs.end()) {
+        return known->second;
+    }
+    std::vector<std::string>& pairs = mKernedPairs[name];
+    ImFont* font = GetFont(name);
+    if (font == nullptr) {
+        return pairs;
+    }
+    // The strongest partner of each letter; digits and punctuation only if no letters are kerned.
+    auto collect = [&](bool letters) {
+        std::vector<std::pair<float, std::string>> found;
+        for (unsigned int l = 33; l < 127; l++) {
+            float best = 0.0f;
+            unsigned int partner = 0;
+            for (unsigned int r = 33; r < 127; r++) {
+                if (letters != (std::isalpha((int)l) && std::isalpha((int)r))) {
+                    continue;
+                }
+                const float kern = std::abs(KernAdvance(font, 1.0f, l, r));
+                if (kern > best) {
+                    best = kern;
+                    partner = r;
+                }
+            }
+            if (partner != 0) {
+                found.push_back({ best, std::string{ (char)l, (char)partner } });
+            }
+        }
+        std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [kern, pair] : found) {
+            pairs.push_back(pair);
+        }
+    };
+    collect(true);
+    if (pairs.empty()) {
+        collect(false);
+    }
+    return pairs;
 }
 
 void GameOverlay::AddDialogueChar(const DialogueChar& character, uint32_t frame) {

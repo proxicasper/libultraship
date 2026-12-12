@@ -142,6 +142,12 @@ class GameOverlay {
     /** @brief Whether the named font is a picture font (sized by cell, not by line). */
     bool IsBitmapFont(const std::string& name);
 
+    /**
+     * @brief The letter pairs this font's own kerning changes the most (like "AV"), strongest
+     *        first, each starting with a different letter. Empty: the font has no kerning.
+     */
+    const std::vector<std::string>& KernedPairs(const std::string& name);
+
     /** @brief Width of one line of UTF-8 text in the named font, with @p style, at @p size pixels. */
     float MeasureStyledLine(const std::string& font, float size, const std::string& text, const TextStyle& style);
 
@@ -252,6 +258,7 @@ class GameOverlay {
     // Raw font files kept for kerning lookups (ImGui itself ignores kerning).
     struct KerningData;
     std::unordered_map<ImFont*, std::shared_ptr<KerningData>> mKerning;
+    std::unordered_map<std::string, std::vector<std::string>> mKernedPairs; // worked out on first use
     std::unordered_map<std::string, BitmapFont> mBitmapFonts;
     // One line laid out: each character and its x offset from the line start, plus the width.
     struct Layout {
