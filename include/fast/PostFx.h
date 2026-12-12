@@ -1,0 +1,109 @@
+#pragma once
+
+#include <cstdint>
+
+// Artist Hub screen effects: settings the game fills in each frame, read by the
+// interpreter, applied by the rendering backend after the world (and HUD) are drawn.
+
+namespace Fast {
+
+struct PostFxSettings {
+    // Set by the game for frames that draw the world; effects are skipped otherwise
+    // (title screen, file select).
+    bool active = false;
+    // The world on screen is a saved picture (pause menu background) with no depth of its own:
+    // keep using the depth of the last real frame, which is the frame in the picture.
+    bool freezeDepth = false;
+    // Counted up by the game for every world frame it draws; effects switch off when it
+    // stops (e.g. back on the title screen).
+    unsigned int worldFrame = 0;
+    // Set by the renderer each frame: whether the screen effects run this frame.
+    bool runEffects = false;
+
+    // Blurred menu background. The menu counts menuBlurRequest up every frame it is open; the
+    // renderer then makes menuBackdrop, a blurred copy of the shown frame (a texture for the
+    // UI, 0 when there is none). gameImageMin/Max are where the game image sits on screen.
+    unsigned int menuBlurRequest = 0;
+    bool menuBlur = false;
+    uintptr_t menuBackdrop = 0;
+    float gameImageMin[2] = { 0.0f, 0.0f };
+    float gameImageMax[2] = { 0.0f, 0.0f };
+
+    bool bloom = false;
+    float bloomStrength = 0.25f;
+    float bloomThreshold = 0.65f;
+    float bloomRadius = 0.5f;
+
+    bool ambientOcclusion = false;
+    float aoStrength = 1.0f;
+    float aoRadius = 8.0f;
+
+    bool haze = false;
+    float hazeAmount = 0.25f;
+    float hazeDistance = 3500.0f;
+    float hazeStart = 1500.0f;
+
+    bool grading = false;
+    float saturation = 1.15f;
+    float warmth = 0.03f;
+    float vignette = 0.10f;
+    float highlights = 0.05f;
+    float selectiveColor = 1.0f; // scales the per-hue tweaks below
+    float yellowShift = 0.012f;  // hue shift of yellows toward orange
+    float yellowDesaturate = 0.07f;
+    float redBoost = 0.15f;
+    float goldenHour = 0.0f; // 0..1, already weighted by the time of day
+    float night = 0.0f;      // 0..1, already weighted by the time of day
+
+    // Lightroom-style adjustments, all 0 = unchanged. Exposure in stops; the rest -1..1.
+    bool adjust = false;
+    float exposure = 0.0f;
+    float contrast = 0.0f;
+    float highlightsAdjust = 0.0f;
+    float shadows = 0.0f;
+    float whites = 0.0f;
+    float blacks = 0.0f;
+    float temperature = 0.0f;
+    float tint = 0.0f;
+    float vibrance = 0.0f;
+    float saturationAdjust = 0.0f;
+
+    // Framebuffer holding the world before the HUD was drawn, or -1. Pixels that
+    // differ from it are HUD and are left out of the effects.
+    int hudSnapshotFb = -1;
+    // The frame right after the skybox was drawn, before any scenery; -1 when there is no sky.
+    int skySnapshotFb = -1;
+
+    // Sky drawn by the effects in place of the game's (outdoor skies only). Colours are set by
+    // the game for the time of day; the camera basis turns screen pixels into view directions
+    // (game space, +Y up) so the clouds stay fixed in the sky.
+    float skyAmount = 0.0f; // 0 = the game's own sky
+    float skyZenith[3] = { 0.3f, 0.6f, 0.95f };
+    float skyHorizon[3] = { 0.78f, 0.9f, 1.0f };
+    float cloudColor[3] = { 0.97f, 0.98f, 1.0f };
+    float cloudCover = 0.0f; // 0..1
+    float starsVisible = 0.0f; // 0..1, night only
+    // Sun, drawn by the effects (the game's own sun is hidden while they draw the sky).
+    float sunDirection[3] = { 0.0f, 1.0f, 0.0f }; // in the sky's space, +Y up
+    float sunVisible = 0.0f;                     // 0..1
+    // Set by the renderer for every drawn frame (so they follow frame interpolation), from the
+    // camera matrix in use when the sky snapshot is copied. View direction through screen
+    // position (x, y) in -1..1, +y up: camForward + x * camRight + y * camUp.
+    bool haveCamera = false;
+    float skyTime = 0.0f; // seconds, for drifting clouds
+    float camForward[3] = { 0.0f, 0.0f, -1.0f };
+    float camRight[3] = { 1.0f, 0.0f, 0.0f };
+    float camUp[3] = { 0.0f, 1.0f, 0.0f };
+
+    // Depth range used to turn the depth buffer into distances (game units).
+    float zNear = 10.0f;
+    float zFar = 12800.0f;
+
+    bool Any() const {
+        return active && (bloom || ambientOcclusion || haze || grading || adjust);
+    }
+};
+
+PostFxSettings& GetPostFxSettings();
+
+} // namespace Fast

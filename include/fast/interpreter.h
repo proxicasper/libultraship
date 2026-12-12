@@ -418,6 +418,8 @@ class Interpreter {
                           uint8_t resize, bool forceFixedAspect = false);
     void SetFrameBuffer(int fb, float noiseScale);
     void CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, bool* hasCopiedPtr);
+    // Records this frame's camera for the effects' sky (see PostFxSettings::haveCamera).
+    void CaptureSkyCamera();
     void ResetFrameBuffer();
     void AdjustPixelDepthCoordinates(float& x, float& y);
     void GetPixelDepthPrepare(float x, float y);
@@ -562,6 +564,7 @@ class Interpreter {
 
     bool mFbActive{};
     bool mRendersToFb{}; // game_renders_to_framebuffer;
+    bool mPostFx = false; // Artist Hub screen effects run on this frame
     std::map<int, FBInfo>::iterator mActiveFrameBuffer;
     std::map<int, FBInfo> mFrameBuffers;
 

@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <set>
 #include "imconfig.h"
+#include "fast/PostFx.h"
 
 namespace Fast {
 struct ShaderProgram;
@@ -77,6 +78,11 @@ class GfxRenderingAPI {
     virtual std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) = 0;
     virtual void* GetFramebufferTextureId(int fbId) = 0;
+    // Artist Hub screen effects: process framebuffer fbId and return the texture to show
+    // instead. Backends without effects return the framebuffer's own texture.
+    virtual void* PostProcess(int fbId, const PostFxSettings& settings) {
+        return GetFramebufferTextureId(fbId);
+    }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;
     virtual void SetTextureFilter(FilteringMode mode) = 0;

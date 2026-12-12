@@ -1,4 +1,5 @@
 #include "fast/Fast3dGui.h"
+#include "fast/PostFx.h"
 
 #include "fast/Fast3dWindow.h"
 #include "ship/Context.h"
@@ -418,6 +419,14 @@ void Fast3dGui::DrawGame() {
     if (fb) {
         ImGui::SetCursorPos(pos);
         ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+    }
+    // Where the game image sits on screen (the menu lines its blurred background up with it).
+    {
+        PostFxSettings& fx = GetPostFxSettings();
+        fx.gameImageMin[0] = mainPos.x + pos.x;
+        fx.gameImageMin[1] = mainPos.y + pos.y;
+        fx.gameImageMax[0] = mainPos.x + pos.x + size.x;
+        fx.gameImageMax[1] = mainPos.y + pos.y + size.y;
     }
 
     ImGui::End();

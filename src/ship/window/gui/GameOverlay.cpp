@@ -56,6 +56,71 @@ void GameOverlay::LoadFont(const std::string& name, float fontSize, const std::s
     mFonts[name] = io.Fonts->AddFontFromMemoryTTF(font->Data, font->DataSize, fontSize, &fontConf);
 }
 
+bool GameOverlay::HasFont(const std::string& name) {
+    auto it = mFonts.find(name);
+    return it != mFonts.end() && it->second != nullptr;
+}
+
+bool GameOverlay::SetTitleCard(const std::string& font, const std::string& text, float alpha, bool centered) {
+    if (!HasFont(font)) {
+        return false;
+    }
+    mTitleFont = font;
+    mTitleText = text;
+    mTitleAlpha = alpha;
+    mTitleCentered = centered;
+    mTitleExpire = ImGui::GetTime() + 0.15;
+    return true;
+}
+
+void GameOverlay::DrawTitleCard() {
+    if (mTitleText.empty() || mTitleAlpha <= 0.0f || ImGui::GetTime() >= mTitleExpire || !HasFont(mTitleFont)) {
+        return;
+    }
+    ImFont* font = mFonts[mTitleFont];
+    const float screenW = GetScreenWidth();
+    const float screenH = GetScreenHeight();
+    ImGui::PushFont(font);
+    // The font is loaded large; scale it so one line is about 6.5% of the screen height.
+    ImGui::SetWindowFontScale((screenH * 0.065f) / font->FontSize);
+    const float lineH = ImGui::GetTextLineHeight();
+
+    // The game pads its lines with spaces to place them in its own banner: drop them.
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= mTitleText.size()) {
+        size_t nl = mTitleText.find('\n', start);
+        std::string line = mTitleText.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+        size_t first = line.find_first_not_of(' ');
+        size_t last = line.find_last_not_of(' ');
+        line = first == std::string::npos ? "" : line.substr(first, last - first + 1);
+        if (!line.empty()) {
+            lines.push_back(line);
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        start = nl + 1;
+    }
+
+    const float blockH = lineH * (float)lines.size();
+    const float area43W = screenH * 4.0f / 3.0f;
+    const float left43 = (screenW - area43W) * 0.5f;
+    // Day/night announcements: middle of the screen. Area names: where the game's title bar sits.
+    float y = mTitleCentered ? (screenH - blockH) * 0.5f : screenH * (74.0f / 240.0f) - blockH * 0.5f;
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, mTitleAlpha));
+    for (const auto& line : lines) {
+        const float w = ImGui::CalcTextSize(line.c_str()).x;
+        const float x = mTitleCentered ? (screenW - w) * 0.5f : left43 + area43W * (30.0f / 320.0f);
+        ImGui::SetCursorPos(ImVec2(x, y));
+        ImGui::TextUnformatted(line.c_str());
+        y += lineH;
+    }
+    ImGui::PopStyleColor();
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
+}
+
 void GameOverlay::TextDraw(float x, float y, bool shadow, ImVec4 color, const char* fmt, ...) {
     char buf[1024];
     va_list args;
@@ -252,6 +317,7 @@ void GameOverlay::Draw() {
         }
     }
 
+    DrawTitleCard();
     ImGui::End();
 }
 

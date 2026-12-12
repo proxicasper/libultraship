@@ -62,6 +62,19 @@ class GameOverlay {
      */
     void LoadFont(const std::string& name, float fontSize, const std::string& path);
 
+    /** @brief Whether a font was loaded under this name. */
+    bool HasFont(const std::string& name);
+
+    /**
+     * @brief Shows a scene title card ("South Clock Town", "Dawn of the First Day") in the named
+     *        font. The game calls this every frame the title is on screen; it disappears shortly
+     *        after the calls stop.
+     * @param centered true for the day/night announcements (middle of the screen); area names
+     *        sit where the game's own title bar is.
+     * @return false if the font isn't loaded (the caller then draws the text itself).
+     */
+    bool SetTitleCard(const std::string& font, const std::string& text, float alpha, bool centered);
+
     /**
      * @brief Selects the font used for subsequent TextDraw() and notification calls.
      * @param name Cache key registered via LoadFont().
@@ -130,6 +143,14 @@ class GameOverlay {
     std::unordered_map<std::string, Overlay> mRegisteredOverlays;
     std::string mCurrentFont = "Default";
     bool mNeedsCleanup = false;
+    std::string mTitleFont;
+    std::string mTitleText;
+    float mTitleAlpha = 0.0f;
+    bool mTitleCentered = false;
+    double mTitleExpire = 0.0;
+
+    /** @brief Draws the title card set by SetTitleCard(), if it is still current. */
+    void DrawTitleCard();
 
     /** @brief Removes expired notification overlays from mRegisteredOverlays. */
     void CleanupNotifications();

@@ -32,6 +32,8 @@
 #include "fast/lus_gbi.h"
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
+#include "fast/PostFx.h"
+#include <chrono>
 
 #include "ship/window/gui/Gui.h"
 #include "ship/resource/ResourceManager.h"
@@ -4436,12 +4438,121 @@ bool gfx_reset_fb_handler_custom(F3DGfx** cmd0) {
     return false;
 }
 
+namespace {
+// Solves inv(m) for a 4x4 matrix (Gauss-Jordan); false if singular.
+bool Invert4(const float m[4][4], float out[4][4]) {
+    float a[4][8];
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            a[r][c] = m[r][c];
+            a[r][c + 4] = r == c ? 1.0f : 0.0f;
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        int pivot = c;
+        for (int r = c + 1; r < 4; r++) {
+            if (fabsf(a[r][c]) > fabsf(a[pivot][c])) {
+                pivot = r;
+            }
+        }
+        if (fabsf(a[pivot][c]) < 1e-12f) {
+            return false;
+        }
+        for (int k = 0; k < 8; k++) {
+            std::swap(a[c][k], a[pivot][k]);
+        }
+        const float inv = 1.0f / a[c][c];
+        for (int k = 0; k < 8; k++) {
+            a[c][k] *= inv;
+        }
+        for (int r = 0; r < 4; r++) {
+            if (r != c && a[r][c] != 0.0f) {
+                const float f = a[r][c];
+                for (int k = 0; k < 8; k++) {
+                    a[r][k] -= f * a[c][k];
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            out[r][c] = a[r][c + 4];
+        }
+    }
+    return true;
+}
+
+// Model-space point at clip position (x, y, z) (row vectors: clip = point * MP).
+void Unproject(const float inv[4][4], float x, float y, float z, float out[3]) {
+    const float v[4] = { x, y, z, 1.0f };
+    float p[4];
+    for (int c = 0; c < 4; c++) {
+        p[c] = v[0] * inv[0][c] + v[1] * inv[1][c] + v[2] * inv[2][c] + v[3] * inv[3][c];
+    }
+    const float w = fabsf(p[3]) > 1e-12f ? p[3] : 1e-12f;
+    for (int c = 0; c < 3; c++) {
+        out[c] = p[c] / w;
+    }
+}
+
+void RayThrough(const float inv[4][4], float x, float y, float out[3]) {
+    float nearP[3], farP[3];
+    Unproject(inv, x, y, -1.0f, nearP);
+    Unproject(inv, x, y, 1.0f, farP);
+    float len = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        out[c] = farP[c] - nearP[c];
+        len += out[c] * out[c];
+    }
+    len = sqrtf(len);
+    for (int c = 0; c < 3; c++) {
+        out[c] /= len > 1e-12f ? len : 1.0f;
+    }
+}
+} // namespace
+
+// The sky snapshot is copied right after the skybox is drawn, so the matrix in use is the
+// camera of this drawn frame (already interpolated). The effects draw their sky with it.
+void Interpreter::CaptureSkyCamera() {
+    PostFxSettings& fx = GetPostFxSettings();
+    float inv[4][4];
+    if (!Invert4(mRsp->MP_matrix, inv)) {
+        fx.haveCamera = false;
+        return;
+    }
+    // Screen x = 1 is game clip x = 1 / (the widescreen stretch AdjXForAspectRatio applies).
+    const float stretch = AdjXForAspectRatio(1.0f);
+    const float edgeX = stretch > 1e-6f ? 1.0f / stretch : 1.0f;
+    float f[3], r[3], u[3];
+    RayThrough(inv, 0.0f, 0.0f, f);
+    RayThrough(inv, edgeX, 0.0f, r);
+    RayThrough(inv, 0.0f, 1.0f, u);
+    const float dr = r[0] * f[0] + r[1] * f[1] + r[2] * f[2];
+    const float du = u[0] * f[0] + u[1] * f[1] + u[2] * f[2];
+    if (dr < 1e-4f || du < 1e-4f) {
+        fx.haveCamera = false;
+        return;
+    }
+    for (int c = 0; c < 3; c++) {
+        fx.camForward[c] = f[c];
+        fx.camRight[c] = r[c] / dr - f[c];
+        fx.camUp[c] = u[c] / du - f[c];
+    }
+    static const auto sStart = std::chrono::steady_clock::now();
+    fx.skyTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - sStart).count();
+    fx.haveCamera = true;
+}
+
 bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = *cmd0;
     bool* hasCopiedPtr = (bool*)cmd->words.w1;
 
     gfx->Flush();
+    const int skyFb = GetPostFxSettings().skySnapshotFb;
+    if (skyFb >= 0 && (int)C0(11, 11) == skyFb) {
+        gfx->CaptureSkyCamera();
+    }
     gfx->CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
     return false;
 }
@@ -5307,6 +5418,39 @@ bool Interpreter::IsFrameReady() {
     return mWapi->IsFrameReady();
 }
 
+PostFxSettings& GetPostFxSettings() {
+    static PostFxSettings sSettings;
+    return sSettings;
+}
+
+namespace {
+// Effects run only while the game keeps drawing world frames.
+bool PostFxWanted() {
+    static unsigned int sLastWorldFrame = 0;
+    static auto sLastChange = std::chrono::steady_clock::now();
+    const PostFxSettings& settings = GetPostFxSettings();
+    auto now = std::chrono::steady_clock::now();
+    if (settings.worldFrame != sLastWorldFrame) {
+        sLastWorldFrame = settings.worldFrame;
+        sLastChange = now;
+    }
+    return settings.Any() && now - sLastChange < std::chrono::milliseconds(250);
+}
+
+// The menu's blurred background, while the menu keeps asking for it.
+bool MenuBlurWanted() {
+    static unsigned int sLastRequest = 0;
+    static auto sLastChange = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const PostFxSettings& settings = GetPostFxSettings();
+    auto now = std::chrono::steady_clock::now();
+    if (settings.menuBlurRequest != sLastRequest) {
+        sLastRequest = settings.menuBlurRequest;
+        sLastChange = now;
+    }
+    return now - sLastChange < std::chrono::milliseconds(250);
+}
+} // namespace
+
 bool Interpreter::ViewportMatchesRendererResolution() {
 #ifdef __APPLE__
     // Always treat the viewport as not matching the render resolution on mac
@@ -5349,7 +5493,16 @@ void Interpreter::StartFrame() {
 
     mPrvDimensions = mCurDimensions;
     mPrevNativeDimensions = mNativeDimensions;
-    if (!ViewportMatchesRendererResolution() || mMsaaLevel > 1) {
+    {
+        PostFxSettings& fx = GetPostFxSettings();
+        fx.runEffects = PostFxWanted();
+        fx.menuBlur = MenuBlurWanted();
+        if (!fx.menuBlur) {
+            fx.menuBackdrop = 0;
+        }
+        mPostFx = fx.runEffects || fx.menuBlur;
+    }
+    if (!ViewportMatchesRendererResolution() || mMsaaLevel > 1 || mPostFx) {
         mRendersToFb = true;
         if (!ViewportMatchesRendererResolution()) {
             mRapi->UpdateFramebufferParameters(mGameFb, mCurDimensions.width, mCurDimensions.height, mMsaaLevel, true,
@@ -5357,10 +5510,12 @@ void Interpreter::StartFrame() {
         } else {
             // MSAA framebuffer needs to be resolved to an equally sized target when complete, which must therefore
             // match the window size
+            // Shown as a texture when screen effects run, so it needs the same flip as a scaled buffer.
             mRapi->UpdateFramebufferParameters(mGameFb, mGfxCurrentWindowDimensions.width,
-                                               mGfxCurrentWindowDimensions.height, mMsaaLevel, false, true, true, true);
+                                               mGfxCurrentWindowDimensions.height, mMsaaLevel, mPostFx, true, true,
+                                               true);
         }
-        if (mMsaaLevel > 1 && !ViewportMatchesRendererResolution()) {
+        if (mMsaaLevel > 1 && (!ViewportMatchesRendererResolution() || mPostFx)) {
             mRapi->UpdateFramebufferParameters(mGameFbMsaaResolved, mCurDimensions.width, mCurDimensions.height, 1,
                                                false, false, false, false);
         }
@@ -5459,15 +5614,21 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     if (mRendersToFb) {
         mRapi->StartDrawToFramebuffer(0, 1);
         mRapi->ClearFramebuffer(true, true);
+        int shownFb = mGameFb;
         if (mMsaaLevel > 1) {
-            if (!ViewportMatchesRendererResolution()) {
+            if (!ViewportMatchesRendererResolution() || mPostFx) {
                 mRapi->ResolveMSAAColorBuffer(mGameFbMsaaResolved, mGameFb);
+                shownFb = mGameFbMsaaResolved;
                 mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFbMsaaResolved);
             } else {
+                shownFb = -1;
                 mRapi->ResolveMSAAColorBuffer(0, mGameFb);
             }
         } else {
             mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFb);
+        }
+        if (mPostFx && shownFb >= 0) {
+            mGfxFrameBuffer = (uintptr_t)mRapi->PostProcess(shownFb, GetPostFxSettings());
         }
     } else if (mFbActive) {
         // Failsafe reset to main framebuffer to prevent softlocking the renderer
