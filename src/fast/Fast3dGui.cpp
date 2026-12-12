@@ -572,6 +572,25 @@ void Fast3dGui::LoadTextureFromRawImage(const std::string& name, const std::stri
     LoadTextureFromResource(name, guiTexture);
 }
 
+void Fast3dGui::LoadTextureFromRgba(const std::string& name, const uint8_t* rgba, uint32_t width,
+                                    uint32_t height) {
+    auto interpreter = mInterpreter.lock();
+    if (interpreter == nullptr || rgba == nullptr || width == 0 || height == 0) {
+        return;
+    }
+    UnloadTexture(name);
+    GfxRenderingAPI* api = interpreter->GetCurrentRenderingAPI();
+    Ship::GuiTextureMetadata meta{};
+    meta.RendererTextureId = api->NewTexture();
+    meta.Width = (int32_t)width;
+    meta.Height = (int32_t)height;
+    api->SelectTexture(0, meta.RendererTextureId);
+    api->SetSamplerParameters(0, true, G_TX_CLAMP, G_TX_CLAMP);
+    api->UploadTexture(rgba, width, height);
+    mGuiTextures[name] = meta;
+    interpreter->ForgetBoundTextures();
+}
+
 void Fast3dGui::LoadTextureFromResource(const std::string& name, std::shared_ptr<Ship::GuiTexture> texture) {
     GfxRenderingAPI* api = mInterpreter.lock()->GetCurrentRenderingAPI();
 

@@ -496,6 +496,12 @@ void Interpreter::ShaderCacheClear() {
     mRapi->ClearShaderCache();
 }
 
+void Interpreter::ForgetBoundTextures() {
+    for (int i = 0; i < 2; i++) {
+        mRdp->textures_changed[i] = true;
+    }
+}
+
 bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     TextureCacheMap::iterator it = mTextureCache.map.find(key);
     TextureCacheNode** n = &mRenderingState.mTextures[i];

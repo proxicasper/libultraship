@@ -191,17 +191,13 @@ vec3 drawSky(vec3 d) {
         float stars = starLayer(d, 45.0, 0.008, 0.0026) + 0.5 * starLayer(d, 110.0, 0.002, 0.0016);
         col += vec3(1.0, 0.97, 0.94) * min(stars, 1.0) * 0.6 * starsVis;
     }
-    float cover = P[13].w;
-    if (cover > 0.001 && d.y > 0.0) {
-        vec2 q = d.xz / (d.y + 0.08) * 1.2 + vec2(0.020, 0.008) * P[12].w;
-        float n = fbm(q);
-        float dens = smoothstep(1.0 - cover, 1.25 - cover, n) * smoothstep(0.0, 0.12, d.y);
-        float shade = 0.80 + 0.20 * smoothstep(0.35, 0.85, fbm(q * 1.7 + 3.1));
-        col = mix(col, P[16].rgb * shade, dens * 0.9);
-    }
     // Sun, always the brightest thing in the sky: a blown-out white centre with a yellow-white
     // edge, a strong halo and a lens starburst (rays fixed to the screen), warmer while it is low.
+    // It is drawn first, behind the clouds: it is in space and the clouds are not.
     float sunVis = P[17].w;
+    float sunGlow = 0.0;
+    float sunDisk = 0.0;
+    vec3 glowC = vec3(1.0);
     if (sunVis > 0.0) {
         vec3 sd = normalize(P[17].xyz);
         float ang = acos(clamp(dot(d, sd), -1.0, 1.0));
@@ -210,16 +206,31 @@ vec3 drawSky(vec3 d) {
         // Yellow-white just outside the disk, paler further out; warmer while the sun is low.
         vec3 nearC = mix(vec3(1.00, 0.93, 0.76), vec3(1.00, 0.78, 0.45), low);
         vec3 farC = mix(vec3(1.00, 0.97, 0.90), vec3(1.00, 0.82, 0.56), low);
-        vec3 glowC = mix(nearC, farC, smoothstep(radius, radius * 4.0, ang));
+        glowC = mix(nearC, farC, smoothstep(radius, radius * 4.0, ang));
         // Starburst: the angle around the sun on screen.
         vec3 off = d - sd * dot(d, sd);
         float phi = atan(dot(off, normalize(P[15].xyz)), dot(off, normalize(P[14].xyz)));
         float rays = pow(abs(cos(phi * 4.0)), 24.0) * exp(-ang / 0.20)
                    + 0.5 * pow(abs(cos(phi * 4.0 + 0.3927)), 36.0) * exp(-ang / 0.10);
-        float glow = 1.10 * exp(-ang / 0.09) + 0.45 * exp(-ang / 0.20) + 0.20 * exp(-ang / 0.50) + 0.7 * rays;
-        col = 1.0 - (1.0 - col) * (1.0 - clamp(glowC * glow * sunVis, 0.0, 1.0));
-        float disk = (1.0 - smoothstep(radius * 0.4, radius, ang)) * sunVis;
-        col = mix(col, vec3(1.0), disk);
+        sunGlow = 1.10 * exp(-ang / 0.09) + 0.45 * exp(-ang / 0.20) + 0.20 * exp(-ang / 0.50) + 0.7 * rays;
+        col = 1.0 - (1.0 - col) * (1.0 - clamp(glowC * sunGlow * sunVis, 0.0, 1.0));
+        sunDisk = (1.0 - smoothstep(radius * 0.4, radius, ang)) * sunVis;
+        col = mix(col, vec3(1.0), sunDisk);
+        // The diffuse light that comes through cloud: a soft patch without the rays.
+        sunGlow = (0.9 * exp(-ang / 0.12) + 0.35 * exp(-ang / 0.30)) * sunVis;
+    }
+    float cover = P[13].w;
+    if (cover > 0.001 && d.y > 0.0) {
+        vec2 q = d.xz / (d.y + 0.08) * 1.2 + vec2(0.020, 0.008) * P[12].w;
+        float n = fbm(q);
+        float dens = smoothstep(1.0 - cover, 1.25 - cover, n) * smoothstep(0.0, 0.12, d.y);
+        float shade = 0.80 + 0.20 * smoothstep(0.35, 0.85, fbm(q * 1.7 + 3.1));
+        vec3 cloud = P[16].rgb * shade;
+        // Clouds in front of the sun light up: its glow shows through as a bright patch and the
+        // disk stays faintly visible, dimmer the thicker the cloud.
+        cloud = 1.0 - (1.0 - cloud) * (1.0 - clamp(glowC * sunGlow * 0.55, 0.0, 1.0));
+        cloud = mix(cloud, vec3(1.0), sunDisk * 0.35);
+        col = mix(col, cloud, dens * 0.9);
     }
     return col;
 }
@@ -532,7 +543,7 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
         return snap.width == fb.width && snap.height == fb.height ? snap.clrbuf : 0;
     };
     const GLuint snapshot = snapshotOf(s.hudSnapshotFb);
-    const GLuint sky = s.grading ? snapshotOf(s.skySnapshotFb) : 0;
+    const GLuint sky = s.modernSky ? snapshotOf(s.skySnapshotFb) : 0;
 
     // Save the state the game's renderer relies on.
     GLint prevProgram = 0, prevVao = 0, prevDrawFbo = 0, prevReadFbo = 0, prevActive = 0;
@@ -579,7 +590,7 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     // Depth (for AO, haze and finding the sky): copied out of the game's depth buffer. Multisampled
     // depth can't be read this way, so those effects are skipped with MSAA.
     bool hasDepth = false;
-    const bool wantDepth = effects && (s.ambientOcclusion || s.haze || (s.grading && s.skyAmount > 0.0f));
+    const bool wantDepth = effects && (s.ambientOcclusion || s.haze || (s.modernSky && s.skyAmount > 0.0f));
     if (wantDepth && s.freezeDepth) {
         hasDepth = sFx.depth != 0 && sFx.depthWidth == w && sFx.depthHeight == h;
     } else if (wantDepth && fb.has_depth_buffer && fb.msaa_level <= 1 && fb.fbo != 0) {

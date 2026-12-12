@@ -443,6 +443,9 @@ class Interpreter {
     ShaderProgram* LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1);
     ColorCombiner* LookupOrCreateColorCombiner(const ColorCombinerKey& key);
     void ShaderCacheClear();
+    // Something else bound textures behind the interpreter's back (a GUI texture upload):
+    // reselect its own on the next draw.
+    void ForgetBoundTextures();
     void TextureCacheClear();
     std::shared_ptr<Ship::IResource> ResolveResourceCached(const char* path);
     bool TextureCacheLookup(int i, const TextureCacheKey& key);

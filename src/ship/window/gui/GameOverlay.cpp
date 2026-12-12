@@ -10,6 +10,16 @@
 #include "ship/window/Window.h"
 #include "ship/window/gui/Gui.h"
 #include "ship/utils/StringHelper.h"
+#include <cstring>
+#include <fstream>
+#include <cmath>
+#include <algorithm>
+#include <imgui_internal.h>
+
+// A private copy of stb_truetype, only for reading kerning pairs (kern and GPOS tables).
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include <imstb_truetype.h>
 
 namespace Ship {
 GameOverlay::GameOverlay() {
@@ -36,6 +46,7 @@ void GameOverlay::LoadFont(const std::string& name, float fontSize, const Resour
     ImFontConfig fontConf = {};
     fontConf.FontDataOwnedByAtlas = false;
     mFonts[name] = io.Fonts->AddFontFromMemoryTTF(font->Data, font->DataSize, fontSize, &fontConf);
+    RememberFontData(mFonts[name], font->Data, font->DataSize);
 }
 
 void GameOverlay::LoadFont(const std::string& name, float fontSize, const std::string& path) {
@@ -55,11 +66,198 @@ void GameOverlay::LoadFont(const std::string& name, float fontSize, const std::s
     ImFontConfig fontConf = {};
     fontConf.FontDataOwnedByAtlas = false;
     mFonts[name] = io.Fonts->AddFontFromMemoryTTF(font->Data, font->DataSize, fontSize, &fontConf);
+    RememberFontData(mFonts[name], font->Data, font->DataSize);
+}
+
+bool GameOverlay::LoadFontFile(const std::string& name, float fontSize, const std::string& filePath) {
+    std::ifstream file(filePath, std::ios::binary | std::ios::ate);
+    if (!file) {
+        SPDLOG_ERROR("Failed to open font file: {}", filePath);
+        return false;
+    }
+    const std::streamsize size = file.tellg();
+    // Fonts are at least a few KB; anything huge is not worth putting in the atlas.
+    if (size < 64 || size > 32 * 1024 * 1024) {
+        SPDLOG_ERROR("Font file has an unusable size: {}", filePath);
+        return false;
+    }
+    file.seekg(0);
+    void* data = IM_ALLOC((size_t)size);
+    if (!file.read(static_cast<char*>(data), size)) {
+        IM_FREE(data);
+        SPDLOG_ERROR("Failed to read font file: {}", filePath);
+        return false;
+    }
+    // Only TrueType/OpenType (and collections): anything else would fail when the atlas is built.
+    const unsigned char* bytes = static_cast<const unsigned char*>(data);
+    const bool isFont = (bytes[0] == 0 && bytes[1] == 1 && bytes[2] == 0 && bytes[3] == 0) ||
+                        memcmp(bytes, "OTTO", 4) == 0 || memcmp(bytes, "true", 4) == 0 ||
+                        memcmp(bytes, "ttcf", 4) == 0;
+    if (!isFont) {
+        IM_FREE(data);
+        SPDLOG_ERROR("Not a TrueType/OpenType font: {}", filePath);
+        return false;
+    }
+    ImFontConfig fontConf = {};
+    fontConf.FontDataOwnedByAtlas = true; // the atlas frees the buffer
+    ImFont* font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data, (int)size, fontSize, &fontConf);
+    if (font == nullptr) {
+        return false;
+    }
+    mFonts[name] = font;
+    RememberFontData(font, data, (size_t)size);
+    return true;
+}
+
+struct GameOverlay::KerningData {
+    std::vector<unsigned char> bytes;
+    stbtt_fontinfo info{};
+    bool ok = false;
+};
+
+void GameOverlay::RememberFontData(ImFont* font, const void* data, size_t size) {
+    if (font == nullptr || data == nullptr || size == 0) {
+        return;
+    }
+    auto kd = std::make_shared<KerningData>();
+    kd->bytes.assign(static_cast<const unsigned char*>(data), static_cast<const unsigned char*>(data) + size);
+    const int offset = stbtt_GetFontOffsetForIndex(kd->bytes.data(), 0);
+    kd->ok = offset >= 0 && stbtt_InitFont(&kd->info, kd->bytes.data(), offset) != 0;
+    mKerning[font] = kd;
+}
+
+float GameOverlay::KernAdvance(ImFont* font, float size, unsigned int left, unsigned int right) {
+    auto it = mKerning.find(font);
+    if (it == mKerning.end() || !it->second->ok || left == 0) {
+        return 0.0f;
+    }
+    stbtt_fontinfo& info = it->second->info;
+    const int kern = stbtt_GetCodepointKernAdvance(&info, (int)left, (int)right);
+    if (kern == 0) {
+        return 0.0f;
+    }
+    // Same scale ImGui rasterised the font at, then to the drawn size.
+    return kern * stbtt_ScaleForPixelHeight(&info, font->FontSize) * (size / font->FontSize);
+}
+
+void GameOverlay::SetTitleCardStyle(const TextStyle& style) {
+    mTitleStyle = style;
+}
+
+void GameOverlay::SetTitleCardBanner(ImTextureID texture, ImVec2 pixels, float scale, ImVec2 offset) {
+    mBannerTexture = texture;
+    mBannerPixels = pixels;
+    mBannerScale = scale;
+    mBannerOffset = offset;
+}
+
+void GameOverlay::RegisterBitmapFont(const std::string& name, const BitmapFont& font) {
+    mBitmapFonts[name] = font;
+}
+
+bool GameOverlay::IsBitmapFont(const std::string& name) {
+    return mBitmapFonts.count(name) != 0;
+}
+
+GameOverlay::Layout GameOverlay::LayOut(const std::string& fontName, float size, const std::string& text,
+                                        const TextStyle& style) {
+    Layout layout;
+    ImFont* font = GetFont(fontName);
+    auto bitmap = mBitmapFonts.find(fontName);
+    const bool isBitmap = bitmap != mBitmapFonts.end();
+    if (font == nullptr && !isBitmap) {
+        return layout;
+    }
+    float x = 0.0f;
+    unsigned int prev = 0;
+    for (const char* s = text.c_str(); *s != 0;) {
+        unsigned int c = 0;
+        s += ImTextCharFromUtf8(&c, s, nullptr);
+        if (c == 0) {
+            break;
+        }
+        float advance = 0.0f;
+        if (isBitmap) {
+            auto g = bitmap->second.glyphs.find(c);
+            if (g == bitmap->second.glyphs.end()) {
+                continue; // the game has no picture for it
+            }
+            advance = g->second.advance * size;
+        } else {
+            x += KernAdvance(font, size, prev, c) * style.kerning;
+            advance = font->GetCharAdvance((ImWchar)c) * (size / font->FontSize);
+        }
+        if (!layout.glyphs.empty()) {
+            x += style.tracking * size; // between characters, not after the last
+        }
+        layout.glyphs.push_back({ c, x });
+        x += advance;
+        prev = c;
+    }
+    layout.width = x;
+    return layout;
+}
+
+float GameOverlay::MeasureStyledLine(const std::string& font, float size, const std::string& text,
+                                     const TextStyle& style) {
+    return LayOut(font, size, text, style).width;
+}
+
+void GameOverlay::DrawStyledLine(ImDrawList* drawList, const std::string& fontName, float size, ImVec2 pos,
+                                 const std::string& text, const TextStyle& style, float alpha) {
+    if (drawList == nullptr) {
+        return;
+    }
+    const Layout layout = LayOut(fontName, size, text, style);
+    ImFont* font = GetFont(fontName);
+    auto bitmap = mBitmapFonts.find(fontName);
+    const bool isBitmap = bitmap != mBitmapFonts.end();
+    pos.y -= style.baseline * size;
+    auto drawAll = [&](ImVec2 offset, ImVec4 colour) {
+        const ImU32 col = ImGui::ColorConvertFloat4ToU32(colour);
+        for (const auto& [c, gx] : layout.glyphs) {
+            const ImVec2 p(std::floor(pos.x + gx + offset.x), std::floor(pos.y + offset.y));
+            if (isBitmap) {
+                const BitmapFont::Glyph& g = bitmap->second.glyphs.at(c);
+                drawList->AddImage(bitmap->second.texture, p, ImVec2(p.x + size, p.y + size), g.uv0, g.uv1, col);
+            } else {
+                font->RenderChar(drawList, size, p, col, (ImWchar)c);
+            }
+        }
+    };
+    if (style.shadow && style.shadowColor.w > 0.0f) {
+        const ImVec2 off(style.shadowOffset.x * size, style.shadowOffset.y * size);
+        ImVec4 sc = style.shadowColor;
+        sc.w *= alpha;
+        const float soft = style.shadowSoftness * size;
+        if (soft < 0.5f) {
+            drawAll(off, sc);
+        } else {
+            // Soft shadow: the shape repeated on two rings, each copy faint, so the edges fade.
+            const int kSamples = 12;
+            ImVec4 each = sc;
+            each.w = sc.w * 0.22f;
+            drawAll(off, each);
+            for (int i = 0; i < kSamples; i++) {
+                const float a = (float)i / kSamples * 6.2831853f;
+                const float r = (i % 2 == 0) ? soft : soft * 0.5f;
+                drawAll(ImVec2(off.x + std::cos(a) * r, off.y + std::sin(a) * r), each);
+            }
+        }
+    }
+    ImVec4 tc = style.color;
+    tc.w *= alpha;
+    drawAll(ImVec2(0.0f, 0.0f), tc);
+}
+
+ImFont* GameOverlay::GetFont(const std::string& name) {
+    auto it = mFonts.find(name);
+    return it != mFonts.end() ? it->second : nullptr;
 }
 
 bool GameOverlay::HasFont(const std::string& name) {
     auto it = mFonts.find(name);
-    return it != mFonts.end() && it->second != nullptr;
+    return (it != mFonts.end() && it->second != nullptr) || mBitmapFonts.count(name) != 0;
 }
 
 bool GameOverlay::SetTitleCard(const std::string& font, const std::string& text, float alpha, bool centered) {
@@ -84,13 +282,12 @@ void GameOverlay::DrawTitleCard() {
     if (gui != nullptr && gui->GetMenu() != nullptr && gui->GetMenu()->IsVisible()) {
         return;
     }
-    ImFont* font = mFonts[mTitleFont];
     const float screenW = GetScreenWidth();
     const float screenH = GetScreenHeight();
-    ImGui::PushFont(font);
-    // The font is loaded large; scale it so one line is about 6.5% of the screen height.
-    ImGui::SetWindowFontScale((screenH * 0.065f) / font->FontSize);
-    const float lineH = ImGui::GetTextLineHeight();
+    // Fonts: one line is about 6.5% of the screen height. The game's own letters keep their
+    // size: a 12-pixel cell on the 240-line screen.
+    const float size = IsBitmapFont(mTitleFont) ? screenH * (12.0f / 240.0f) : screenH * 0.065f;
+    const float lineH = size * mTitleStyle.leading;
 
     // The game pads its lines with spaces to place them in its own banner: drop them.
     std::vector<std::string> lines;
@@ -110,22 +307,39 @@ void GameOverlay::DrawTitleCard() {
         start = nl + 1;
     }
 
-    const float blockH = lineH * (float)lines.size();
+    // Leading spaces the lines apart; the block is still one font size tall per line at 100%.
+    const float blockH = lines.empty() ? 0.0f : lineH * (float)(lines.size() - 1) + size;
     const float area43W = screenH * 4.0f / 3.0f;
     const float left43 = (screenW - area43W) * 0.5f;
     // Day/night announcements: middle of the screen. Area names: where the game's title bar sits.
     float y = mTitleCentered ? (screenH - blockH) * 0.5f : screenH * (74.0f / 240.0f) - blockH * 0.5f;
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, mTitleAlpha));
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const ImVec2 origin = ImGui::GetWindowPos();
+    const float textLeft = left43 + area43W * (30.0f / 320.0f);
+
+    // Banner picture: centred on the text block. Baseline is left out on purpose, so it moves
+    // the text against the banner (to line a font up with it) rather than both together.
+    if (mBannerTexture != nullptr && mBannerPixels.x > 0.0f && mBannerPixels.y > 0.0f) {
+        float widest = 0.0f;
+        for (const auto& line : lines) {
+            widest = std::max(widest, MeasureStyledLine(mTitleFont, size, line, mTitleStyle));
+        }
+        const float centreX = mTitleCentered ? screenW * 0.5f : textLeft + widest * 0.5f;
+        const float centreY = y + blockH * 0.5f;
+        const float k = mBannerScale * screenH / 1080.0f;
+        const ImVec2 half(mBannerPixels.x * k * 0.5f, mBannerPixels.y * k * 0.5f);
+        const ImVec2 c(origin.x + centreX + mBannerOffset.x * screenH, origin.y + centreY + mBannerOffset.y * screenH);
+        drawList->AddImage(mBannerTexture, ImVec2(c.x - half.x, c.y - half.y), ImVec2(c.x + half.x, c.y + half.y),
+                           ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                           ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, mTitleAlpha)));
+    }
     for (const auto& line : lines) {
-        const float w = ImGui::CalcTextSize(line.c_str()).x;
-        const float x = mTitleCentered ? (screenW - w) * 0.5f : left43 + area43W * (30.0f / 320.0f);
-        ImGui::SetCursorPos(ImVec2(x, y));
-        ImGui::TextUnformatted(line.c_str());
+        const float w = MeasureStyledLine(mTitleFont, size, line, mTitleStyle);
+        const float x = mTitleCentered ? (screenW - w) * 0.5f : textLeft;
+        DrawStyledLine(drawList, mTitleFont, size, ImVec2(origin.x + x, origin.y + y), line, mTitleStyle,
+                       mTitleAlpha);
         y += lineH;
     }
-    ImGui::PopStyleColor();
-    ImGui::SetWindowFontScale(1.0f);
-    ImGui::PopFont();
 }
 
 void GameOverlay::TextDraw(float x, float y, bool shadow, ImVec4 color, const char* fmt, ...) {

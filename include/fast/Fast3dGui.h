@@ -132,6 +132,12 @@ class Fast3dGui : public Ship::Gui {
     void LoadTextureFromRawImage(const std::string& name, const std::string& path);
 
     /**
+     * @brief Uploads RGBA8 pixels (any size) as a smoothly filtered texture under @p name,
+     *        replacing a texture already cached under that name. Safe to call mid-game.
+     */
+    void LoadTextureFromRgba(const std::string& name, const uint8_t* rgba, uint32_t width, uint32_t height);
+
+    /**
      * @brief Uploads a pre-loaded GuiTexture resource to the GPU and caches it.
      * @param name    Cache key.
      * @param texture Loaded GuiTexture resource.

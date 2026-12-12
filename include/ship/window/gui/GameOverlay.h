@@ -10,6 +10,36 @@
 
 namespace Ship {
 
+/**
+ * @brief How styled overlay text (title cards, dialogue) is drawn. Lengths are in em: fractions
+ *        of the drawn font size, so a style looks the same at any screen size.
+ */
+struct TextStyle {
+    ImVec4 color = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+    bool shadow = false;
+    ImVec4 shadowColor = ImVec4(0.0f, 0.0f, 0.0f, 0.75f);
+    ImVec2 shadowOffset = ImVec2(0.05f, 0.05f); // em, +x right, +y down
+    float shadowSoftness = 0.0f;                // em, blur radius
+    float kerning = 1.0f;                       // scale of the font's own pair kerning (0 = off)
+    float tracking = 0.0f;                      // em added after every character
+    float leading = 1.0f;                       // line height, times the font's own
+    float baseline = 0.0f;                      // em, +up
+};
+
+/**
+ * @brief A font made of pictures (like the game's own letters): one square cell per character
+ *        in a single texture. Drawn at "size" pixels per cell.
+ */
+struct BitmapFont {
+    struct Glyph {
+        ImVec2 uv0, uv1;
+        float advance; // fraction of the cell width
+    };
+    ImTextureID texture = nullptr;
+    std::unordered_map<unsigned int, Glyph> glyphs;
+};
+
+
 /** @brief Identifies the type of an overlay item rendered by GameOverlay. */
 enum class OverlayType {
     TEXT,         ///< A fixed-position text label.
@@ -62,8 +92,45 @@ class GameOverlay {
      */
     void LoadFont(const std::string& name, float fontSize, const std::string& path);
 
+    /**
+     * @brief Loads a .ttf/.otf file from disk (outside the archives) and registers it under @p name.
+     *        Must be called before the font atlas is built, like the other LoadFont() calls.
+     * @return false if the file can't be read or isn't a usable font.
+     */
+    bool LoadFontFile(const std::string& name, float fontSize, const std::string& filePath);
+
     /** @brief Whether a font was loaded under this name. */
     bool HasFont(const std::string& name);
+
+    /** @brief The font loaded under this name, or nullptr. */
+    ImFont* GetFont(const std::string& name);
+
+    /** @brief Style for the title cards set by SetTitleCard(). */
+    void SetTitleCardStyle(const TextStyle& style);
+
+    /**
+     * @brief Picture drawn behind the title card text, centred on it (nullptr texture: none).
+     * @param pixels Image size; drawn at pixels * scale * (screen height / 1080).
+     * @param offset Nudge from the text centre, as fractions of the screen height (+x right, +y down).
+     */
+    void SetTitleCardBanner(ImTextureID texture, ImVec2 pixels, float scale, ImVec2 offset);
+
+    /** @brief Registers a picture font under @p name (usable wherever a font name is taken). */
+    void RegisterBitmapFont(const std::string& name, const BitmapFont& font);
+
+    /** @brief Whether the named font is a picture font (sized by cell, not by line). */
+    bool IsBitmapFont(const std::string& name);
+
+    /** @brief Width of one line of UTF-8 text in the named font, with @p style, at @p size pixels. */
+    float MeasureStyledLine(const std::string& font, float size, const std::string& text, const TextStyle& style);
+
+    /**
+     * @brief Draws one line of UTF-8 text with @p style: kerning and tracking between characters,
+     *        baseline shift, optional (soft) shadow. @p pos is the line's top-left before the shift.
+     * @param alpha Fades text and shadow together (title card fade in/out).
+     */
+    void DrawStyledLine(ImDrawList* drawList, const std::string& font, float size, ImVec2 pos,
+                        const std::string& text, const TextStyle& style, float alpha = 1.0f);
 
     /**
      * @brief Shows a scene title card ("South Clock Town", "Dawn of the First Day") in the named
@@ -148,6 +215,23 @@ class GameOverlay {
     float mTitleAlpha = 0.0f;
     bool mTitleCentered = false;
     double mTitleExpire = 0.0;
+    TextStyle mTitleStyle;
+    ImTextureID mBannerTexture = nullptr;
+    ImVec2 mBannerPixels = ImVec2(0.0f, 0.0f);
+    float mBannerScale = 1.0f;
+    ImVec2 mBannerOffset = ImVec2(0.0f, 0.0f);
+    // Raw font files kept for kerning lookups (ImGui itself ignores kerning).
+    struct KerningData;
+    std::unordered_map<ImFont*, std::shared_ptr<KerningData>> mKerning;
+    std::unordered_map<std::string, BitmapFont> mBitmapFonts;
+    // One line laid out: each character and its x offset from the line start, plus the width.
+    struct Layout {
+        std::vector<std::pair<unsigned int, float>> glyphs;
+        float width = 0.0f;
+    };
+    Layout LayOut(const std::string& font, float size, const std::string& text, const TextStyle& style);
+    void RememberFontData(ImFont* font, const void* data, size_t size);
+    float KernAdvance(ImFont* font, float size, unsigned int left, unsigned int right);
 
     /** @brief Draws the title card set by SetTitleCard(), if it is still current. */
     void DrawTitleCard();

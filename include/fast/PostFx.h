@@ -82,6 +82,7 @@ struct PostFxSettings {
     // Sky drawn by the effects in place of the game's (outdoor skies only). Colours are set by
     // the game for the time of day; the camera basis turns screen pixels into view directions
     // (game space, +Y up) so the clouds stay fixed in the sky.
+    bool modernSky = false; // the procedural sky, independent of the colour grade
     float skyAmount = 0.0f; // 0 = the game's own sky
     float skyZenith[3] = { 0.3f, 0.6f, 0.95f };
     float skyHorizon[3] = { 0.78f, 0.9f, 1.0f };
@@ -105,7 +106,7 @@ struct PostFxSettings {
     float zFar = 12800.0f;
 
     bool Any() const {
-        return active && (bloom || ambientOcclusion || haze || grading || adjust);
+        return active && (bloom || ambientOcclusion || haze || grading || adjust || modernSky);
     }
 };
 
