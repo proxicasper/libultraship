@@ -44,7 +44,6 @@
 
 #include "fast/Fast3dWindow.h"
 #include "fast/Shading.h"
-#include "fast/NodeMaterials.h"
 
 #define DEBUG_D3D 0
 
@@ -262,7 +261,7 @@ void GfxRenderingAPIDX11::Init() {
     ZeroMemory(&vertex_buffer_desc, sizeof(D3D11_BUFFER_DESC));
 
     vertex_buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
-    vertex_buffer_desc.ByteWidth = 256 * 80 * 3 * sizeof(float); // Same as mBufVbo size in the interpreter
+    vertex_buffer_desc.ByteWidth = 256 * 64 * 3 * sizeof(float); // Same as mBufVbo size in the interpreter
     vertex_buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     vertex_buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     vertex_buffer_desc.MiscFlags = 0;
@@ -420,24 +419,9 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
         throw Ship::HResultException(hr, "Vertex shader compilation failed");
     }
 
-    // A mod's program that doesn't compile: draw the material without it.
-    const auto withoutNodes = [&]() {
-        DisableNodeMaterial(cc_features.node_material,
-                            error_blob != nullptr ? (const char*)error_blob->GetBufferPointer() : "unknown error");
-        const uint64_t plain = WithNodeMaterial(shader_id1, 0);
-        ShaderProgram* prg = LookupShader(shader_id0, plain);
-        if (prg == nullptr) {
-            return CreateAndLoadNewShader(shader_id0, plain);
-        }
-        LoadShader(prg);
-        return prg;
-    };
     hr = mD3dCompile(buf, len, nullptr, nullptr, nullptr, "PSMain", "ps_4_0", compile_flags, 0, ps.GetAddressOf(),
                      error_blob.GetAddressOf());
 
-    if (FAILED(hr) && CCFeaturesUseNodes(cc_features)) {
-        return withoutNodes();
-    }
     if (FAILED(hr)) {
         char* err = (char*)error_blob->GetBufferPointer();
         MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
@@ -516,14 +500,6 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
         }
     }
 
-    if (CCFeaturesUseNodes(cc_features)) {
-        for (UINT i = 0; i < 3; i++) {
-            const DXGI_FORMAT format = i == 0 ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT;
-            ied[ied_index++] = { "NODEFRAME", i, format, 0,
-                                 D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
-        }
-    }
-
     ThrowIfFailed(mDevice->CreateInputLayout(ied, ied_index, vs->GetBufferPointer(), vs->GetBufferSize(),
                                              prg->input_layout.GetAddressOf()));
 
@@ -564,13 +540,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     prg->usesNormals = uses_normals;
     prg->usedTextures[SHADER_NORMAL_TEXTURE] = uses_normals && cc_features.usedTextures[0];
     prg->usedTextures[SHADER_MATERIAL_TEXTURE] = prg->usedTextures[SHADER_NORMAL_TEXTURE];
-
-    if (CCFeaturesUseNodes(cc_features)) {
-        prg->nodeMaterial = cc_features.node_material;
-        for (size_t i = 0; i < GetNodeMaterial(prg->nodeMaterial)->images.size(); i++) {
-            prg->usedTextures[SHADER_FIRST_NODE_TEXTURE + i] = true;
-        }
-    }
+    prg->usedTextures[SHADER_EMISSION_TEXTURE] = prg->usedTextures[SHADER_NORMAL_TEXTURE];
 
     return (struct ShaderProgram*)(mShaderProgram = prg);
 }
@@ -582,10 +552,6 @@ struct ShaderProgram* GfxRenderingAPIDX11::LookupShader(uint64_t shader_id0, uin
 
 bool GfxRenderingAPIDX11::ShaderUsesNormals(struct ShaderProgram* prg) {
     return ((struct ShaderProgramD3D11*)prg)->usesNormals;
-}
-
-int GfxRenderingAPIDX11::ShaderNodeMaterial(struct ShaderProgram* prg) {
-    return ((struct ShaderProgramD3D11*)prg)->nodeMaterial;
 }
 
 void GfxRenderingAPIDX11::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) {
@@ -1451,7 +1417,6 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
                                              bool include_root_signature, bool three_point_filtering, bool use_srgb) {
     raw_numFloats = 4;
-    const NodeMaterial* node = CCFeaturesUseNodes(cc_features) ? GetNodeMaterial(cc_features.node_material) : nullptr;
 
     prism::Processor processor;
     prism::ContextItems mContext = {
@@ -1480,10 +1445,6 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
         { "o_invisible", cc_features.opt_invisible },
         { "o_grayscale", cc_features.opt_grayscale },
         { "o_normals", CCFeaturesUseNormals(cc_features) },
-        { "o_nodes", node != nullptr },
-        { "o_node_images", node != nullptr ? (int)node->images.size() : 0 },
-        { "o_node_soft", node != nullptr && node->code.find("nodeTextureSoft") != std::string::npos },
-        { "node_code", node != nullptr ? node->code : std::string() },
         { "o_prim_depth", cc_features.opt_prim_depth },
         { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },

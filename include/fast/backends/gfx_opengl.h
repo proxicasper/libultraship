@@ -30,7 +30,6 @@ struct ShaderProgram {
     uint8_t numInputs;
     bool usedTextures[SHADER_MAX_TEXTURES];
     bool usesNormals;
-    int nodeMaterial = 0;
     uint8_t numFloats;
     GLint attribLocations[24];
     uint8_t attribSizes[24];
@@ -71,7 +70,6 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     ShaderProgram* LookupShader(uint64_t shaderId0, uint64_t shaderId1) override;
     void ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) override;
     bool ShaderUsesNormals(ShaderProgram* prg) override;
-    int ShaderNodeMaterial(ShaderProgram* prg) override;
     void ClearShaderCache() override;
     uint32_t NewTexture() override;
     void SelectTexture(int tile, uint32_t textureId) override;
@@ -118,8 +116,6 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
   private:
     void SetUniforms(ShaderProgram* prg) const;
     std::string BuildFsShader(const CCFeatures& cc_features);
-    ShaderProgram* WithoutNodeMaterial(uint64_t shader_id0, uint64_t shader_id1, int node, const char* reason,
-                                       std::initializer_list<GLuint> shaders, GLuint program);
     void SetPerDrawUniforms();
 
     std::vector<TextureInfo> textures;
@@ -130,7 +126,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     int8_t mLastBlendEnabled = -1;
     int8_t mLastScissorEnabled = -1;
 
-    std::map<std::pair<uint64_t, uint64_t>, ShaderProgram> mShaderProgramPool;
+    std::map<std::pair<uint64_t, uint32_t>, ShaderProgram> mShaderProgramPool;
     ShaderProgram* mCurrentShaderProgram;
     ShaderProgram* mLastLoadedShader = nullptr;
 

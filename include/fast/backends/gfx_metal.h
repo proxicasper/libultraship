@@ -48,7 +48,7 @@ static size_t cantor(uint64_t a, uint64_t b) {
 }
 
 struct hash_pair_shader_ids {
-    size_t operator()(const std::pair<uint64_t, uint64_t>& p) const {
+    size_t operator()(const std::pair<uint64_t, uint32_t>& p) const {
         auto value1 = p.first;
         auto value2 = p.second;
         return cantor(value1, value2);
@@ -67,7 +67,6 @@ struct ShaderProgramMetal {
     uint8_t numFloats;
     bool usedTextures[SHADER_MAX_TEXTURES];
     bool usesNormals = false;
-    int nodeMaterial = 0;
     bool markedForDeletion = false;
 
     // hashed by msaa_level
@@ -144,7 +143,6 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     ShaderProgram* LookupShader(uint64_t shaderId0, uint64_t shaderId1) override;
     void ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) override;
     bool ShaderUsesNormals(ShaderProgram* prg) override;
-    int ShaderNodeMaterial(ShaderProgram* prg) override;
     void ClearShaderCache() override;
     uint32_t NewTexture() override;
     void SelectTexture(int tile, uint32_t textureId) override;
@@ -203,7 +201,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
 
     int mCurrentVertexBufferPoolIndex = 0;
     MTL::Buffer* mVertexBufferPool[kMaxVertexBufferPoolSize];
-    std::unordered_map<std::pair<uint64_t, uint64_t>, struct ShaderProgramMetal, hash_pair_shader_ids>
+    std::unordered_map<std::pair<uint64_t, uint32_t>, struct ShaderProgramMetal, hash_pair_shader_ids>
         mShaderProgramPool;
 
     std::vector<struct TextureDataMetal> mTextures;

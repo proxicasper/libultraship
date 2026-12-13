@@ -59,15 +59,6 @@ float4 grayscale : GRAYSCALE;
     float3 colB : LIGHTCOL1;
     @{update_floats(3)}
 @end
-@if(o_nodes)
-    // World space: normal (w: which side the V direction is on), U direction and position.
-    float4 nodeN : NODEFRAME0;
-    @{update_floats(4)}
-    float3 nodeT : NODEFRAME1;
-    @{update_floats(3)}
-    float3 nodeP : NODEFRAME2;
-    @{update_floats(3)}
-@end
 };
 
 @if(o_textures[0]) 
@@ -92,14 +83,9 @@ float4 grayscale : GRAYSCALE;
         SamplerState g_samplerNormal0 : register(s6);
         Texture2D g_textureMaterial0 : register(t7); // see materialShine
         SamplerState g_samplerMaterial0 : register(s7);
+        Texture2D g_textureEmission0 : register(t8);
+        SamplerState g_samplerEmission0 : register(s8);
         static const float kNormalStrength = 1.0;
-    @end
-@end
-@if(o_nodes)
-    @for(i in 0..o_node_images)
-        Texture2D g_nodeImage@{i} : register(t@{i + 8});
-        SamplerState g_nodeSampler@{i} : register(s@{i + 8});
-        #define nodeImage@{i}(uv) g_nodeImage@{i}.Sample(g_nodeSampler@{i}, uv)
     @end
 @end
 
@@ -183,11 +169,6 @@ PSInput VSMain(
     , float3 colA : LIGHTCOL0
     , float3 colB : LIGHTCOL1
 @end
-@if(o_nodes)
-    , float4 nodeN : NODEFRAME0
-    , float3 nodeT : NODEFRAME1
-    , float3 nodeP : NODEFRAME2
-@end
 ) {
     PSInput result;
     result.position = position;
@@ -228,11 +209,6 @@ PSInput VSMain(
         result.lightB = lightB;
         result.colA = colA;
         result.colB = colB;
-    @end
-    @if(o_nodes)
-        result.nodeN = nodeN;
-        result.nodeT = nodeT;
-        result.nodeP = nodeP;
     @end
 
     return result;
@@ -332,7 +308,7 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     r.glow = lerp(cb, ca, keyA) * lit * contrast * 0.5 * p.w * outline;
     return r;
 }
-// Material maps: red occlusion, green roughness, blue metal, alpha 1 - glow.
+// Material maps: red occlusion, green roughness, blue metal.
 // One light's reflection: f0 is the colour of a surface seen head-on.
 float3 materialShine(float3 n, float3 v, float3 l, float3 color, float3 f0, float rough, float cel) {
     float3 h = celUnit(l + v);
@@ -375,345 +351,14 @@ float3 materialColor(float3 texel, float3 shade, float3 ambient, float3 n, float
     float k2 = min(k.x * k.x, exp2(-9.28 * nv)) * k.x + k.y;
     reflected += around * (f0 * (k.z - 1.04 * k2) + (k.w + 1.04 * k2));
 
-    float3 lit = texel * (1.0 - 0.85 * metal) + reflected * gloss * shine;
-    return saturate(lerp(lit, albedo, 1.0 - map.a));
+    return saturate(texel * (1.0 - 0.85 * metal) + reflected * gloss * shine);
+}
+
+// Emission maps: light a surface gives off by itself. Adds it the way light adds up, without washing colours out.
+float3 addEmission(float3 color, float3 emission) {
+    return dot(emission, emission) > 0.0 ? saturate(sqrt(color * color + emission * emission)) : color;
 }
 // End of shading.
-@if(o_nodes)
-// Node materials: what a mod's Blender shader nodes need. The same text in the OpenGL, DirectX and Metal
-// shaders. Colours are linear here, as in Blender, and directions use Blender's axes (Z up).
-float ndMod(float a, float b) {
-    return b == 0.0 ? 0.0 : a - b * floor(a / b + 0.000001);
-}
-
-float ndDiv(float a, float b) {
-    return b == 0.0 ? 0.0 : a / b;
-}
-
-float ndPow(float a, float b) {
-    if (a >= 0.0) return pow(max(a, 0.0000001), b);
-    float whole = floor(b + 0.5);
-    return abs(b - whole) > 0.0001 ? 0.0 : pow(-a, b) * (ndMod(whole, 2.0) > 0.5 ? -1.0 : 1.0);
-}
-
-float ndLum(float3 c) {
-    return dot(c, float3(0.2126, 0.7152, 0.0722));
-}
-
-float3 ndLinear(float3 c) {
-    float3 low = c / 12.92;
-    float3 high = pow(max((c + 0.055) / 1.055, float3(0.0001, 0.0001, 0.0001)), float3(2.4, 2.4, 2.4));
-    return lerp(low, high, step(float3(0.04045, 0.04045, 0.04045), c));
-}
-
-float3 ndGamma(float3 c) {
-    float3 low = c * 12.92;
-    float third = 1.0 / 2.4;
-    float3 high = 1.055 * pow(max(c, float3(0.0001, 0.0001, 0.0001)), float3(third, third, third)) - 0.055;
-    return saturate(lerp(low, high, step(float3(0.0031308, 0.0031308, 0.0031308), c)));
-}
-
-float3 ndToHsv(float3 c) {
-    float high = max(c.x, max(c.y, c.z));
-    float range = high - min(c.x, min(c.y, c.z));
-    float h = 0.0;
-    if (range > 0.0) {
-        if (c.x >= high) h = (c.y - c.z) / range;
-        else if (c.y >= high) h = 2.0 + (c.z - c.x) / range;
-        else h = 4.0 + (c.x - c.y) / range;
-    }
-    return float3(frac(h / 6.0), high > 0.0 ? range / high : 0.0, high);
-}
-
-float3 ndFromHsv(float3 c) {
-    float3 k = abs(frac(float3(c.x, c.x + 2.0 / 3.0, c.x + 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
-    return c.z * lerp(float3(1.0, 1.0, 1.0), saturate(k), c.y);
-}
-
-float3 ndHueSat(float3 c, float hue, float sat, float value, float fac) {
-    float3 hsv = ndToHsv(c);
-    float3 made = ndFromHsv(float3(frac(hsv.x + hue + 0.5), saturate(hsv.y * sat), hsv.z * value));
-    return lerp(c, max(made, float3(0.0, 0.0, 0.0)), fac);
-}
-
-float3 ndRotate(float3 v, float3 axis, float angle) {
-    float3 a = celUnit(axis);
-    float c = cos(angle);
-    return v * c + cross(a, v) * sin(angle) + a * dot(a, v) * (1.0 - c);
-}
-
-float3 ndEuler(float3 v, float3 r) {
-    float3 c = cos(r);
-    float3 s = sin(r);
-    v = float3(v.x, v.y * c.x - v.z * s.x, v.y * s.x + v.z * c.x);
-    v = float3(v.x * c.y + v.z * s.y, v.y, v.z * c.y - v.x * s.y);
-    return float3(v.x * c.z - v.y * s.z, v.x * s.z + v.y * c.z, v.z);
-}
-
-float3 ndEulerBack(float3 v, float3 r) {
-    float3 c = cos(r);
-    float3 s = sin(r);
-    v = float3(v.x * c.z + v.y * s.z, v.y * c.z - v.x * s.z, v.z);
-    v = float3(v.x * c.y - v.z * s.y, v.y, v.z * c.y + v.x * s.y);
-    return float3(v.x, v.y * c.x + v.z * s.x, v.z * c.x - v.y * s.x);
-}
-
-// The rotation that turns this direction straight up.
-float3 ndRotationUp(float3 v) {
-    float a = atan2(v.y, v.z);
-    return float3(a, -atan2(v.x, sqrt(v.y * v.y + v.z * v.z)), 0.0);
-}
-
-// How much a surface facing n mirrors, for this index of refraction.
-float ndFresnel(float3 n, float3 toEye, float ior) {
-    float c = abs(dot(n, toEye));
-    float g = ior * ior - 1.0 + c * c;
-    if (g <= 0.0) return 1.0;
-    g = sqrt(g);
-    float a = (g - c) / (g + c);
-    float b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
-    return 0.5 * a * a * (1.0 + b * b);
-}
-
-float ndFacing(float3 n, float3 toEye, float blend) {
-    float f = abs(dot(n, toEye));
-    float b = clamp(blend, 0.0, 0.99999);
-    if (b != 0.5) f = pow(max(f, 0.0000001), b < 0.5 ? 2.0 * b : 0.5 / (1.0 - b));
-    return 1.0 - f;
-}
-
-// The game's light on a white surface facing n.
-float3 ndLit(float3 n, float3 la, float3 lb, float3 ca, float3 cb, float3 ambient) {
-    return ndLinear(saturate(ambient + ca * max(dot(n, la), 0.0) + cb * max(dot(n, lb), 0.0)));
-}
-
-float ndMapRange(float x, float a, float b, float c, float d) {
-    return b == a ? 0.0 : c + (x - a) / (b - a) * (d - c);
-}
-
-// Noise made the way Blender makes it, so patterns match: Bob Jenkins's lookup3 hash for Perlin noise, and
-// PCG for the points of Voronoi cells.
-uint ndTurn(uint x, uint k) {
-    return (x << k) | (x >> (32u - k));
-}
-
-uint ndFinal(uint a, uint b, uint c) {
-    c ^= b; c -= ndTurn(b, 14u);
-    a ^= c; a -= ndTurn(c, 11u);
-    b ^= a; b -= ndTurn(a, 25u);
-    c ^= b; c -= ndTurn(b, 16u);
-    a ^= c; a -= ndTurn(c, 4u);
-    b ^= a; b -= ndTurn(a, 14u);
-    c ^= b; c -= ndTurn(b, 24u);
-    return c;
-}
-
-uint ndHash(int x, int y, int z) {
-    return ndFinal(uint(x) + 0xdeadbf08u, uint(y) + 0xdeadbf08u, uint(z) + 0xdeadbf08u);
-}
-
-uint ndHash2(int x, int y) {
-    return ndFinal(uint(x) + 0xdeadbf04u, uint(y) + 0xdeadbf04u, 0xdeadbf04u);
-}
-
-uint ndHash4(int x, int y, int z, int w) {
-    uint a = uint(x) + 0xdeadbf0cu;
-    uint b = uint(y) + 0xdeadbf0cu;
-    uint c = uint(z) + 0xdeadbf0cu;
-    a -= c; a ^= ndTurn(c, 4u); c += b;
-    b -= a; b ^= ndTurn(a, 6u); a += c;
-    c -= b; c ^= ndTurn(b, 8u); b += a;
-    a -= c; a ^= ndTurn(c, 16u); c += b;
-    b -= a; b ^= ndTurn(a, 19u); a += c;
-    c -= b; c ^= ndTurn(b, 4u); b += a;
-    return ndFinal(a + uint(w), b, c);
-}
-
-float ndRandom(float3 p) {
-    return float(ndHash(int(floor(p.x)), int(floor(p.y)), int(floor(p.z))) >> 8u) / 16777215.0;
-}
-
-float3 ndRandom3(float3 p) {
-    return float3(ndRandom(p), ndRandom(p + float3(71.0, 0.0, 0.0)), ndRandom(p + float3(0.0, 113.0, 0.0)));
-}
-
-uint ndFold(uint x) {
-    return x ^ uint(int(x) >> 16);
-}
-
-// A random point, 0..1 each way, for a whole-numbered cell.
-float3 ndCell(float3 cell) {
-    uint x = uint(int(cell.x)) * 1664525u + 1013904223u;
-    uint y = uint(int(cell.y)) * 1664525u + 1013904223u;
-    uint z = uint(int(cell.z)) * 1664525u + 1013904223u;
-    x += y * z; y += z * x; z += x * y;
-    x = ndFold(x); y = ndFold(y); z = ndFold(z);
-    x += y * z; y += z * x; z += x * y;
-    return float3(float(x & 0x7fffffffu), float(y & 0x7fffffffu), float(z & 0x7fffffffu)) / 2147483647.0;
-}
-
-float3 ndCellFlat(float3 cell) {
-    uint x = uint(int(cell.x)) * 1664525u + 1013904223u;
-    uint y = uint(int(cell.y)) * 1664525u + 1013904223u;
-    x += y * 1664525u; y += x * 1664525u;
-    x = ndFold(x); y = ndFold(y);
-    x += y * 1664525u; y += x * 1664525u;
-    return float3(float(x & 0x7fffffffu), float(y & 0x7fffffffu), 0.0) / 2147483647.0;
-}
-
-float ndSign(uint hash, uint bit, float x) {
-    return (hash & bit) != 0u ? -x : x;
-}
-
-float ndGrad(uint hash, float3 p) {
-    uint h = hash & 15u;
-    float u = h < 8u ? p.x : p.y;
-    float v = h < 4u ? p.y : (h == 12u || h == 14u) ? p.x : p.z;
-    return ndSign(h, 1u, u) + ndSign(h, 2u, v);
-}
-
-float ndGrad2(uint hash, float x, float y) {
-    uint h = hash & 7u;
-    return ndSign(h, 1u, h < 4u ? x : y) + ndSign(h, 2u, 2.0 * (h < 4u ? y : x));
-}
-
-float ndGrad4(uint hash, float4 p) {
-    uint h = hash & 31u;
-    return ndSign(h, 1u, h < 24u ? p.x : p.y) + ndSign(h, 2u, h < 16u ? p.y : p.z) + ndSign(h, 4u, h < 8u ? p.z : p.w);
-}
-
-float ndFade(float t) {
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-}
-
-float ndPerlin2(float2 p) {
-    float2 whole = floor(p);
-    int x = int(whole.x);
-    int y = int(whole.y);
-    float2 f = p - whole;
-    float u = ndFade(f.x);
-    return 0.6616 * lerp(lerp(ndGrad2(ndHash2(x, y), f.x, f.y), ndGrad2(ndHash2(x + 1, y), f.x - 1.0, f.y), u),
-                         lerp(ndGrad2(ndHash2(x, y + 1), f.x, f.y - 1.0),
-                              ndGrad2(ndHash2(x + 1, y + 1), f.x - 1.0, f.y - 1.0), u), ndFade(f.y));
-}
-
-float ndPerlin(float3 p) {
-    float3 whole = floor(p);
-    int x = int(whole.x);
-    int y = int(whole.y);
-    int z = int(whole.z);
-    float3 f = p - whole;
-    float3 t = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float low = lerp(lerp(ndGrad(ndHash(x, y, z), f), ndGrad(ndHash(x + 1, y, z), f - float3(1.0, 0.0, 0.0)), t.x),
-                     lerp(ndGrad(ndHash(x, y + 1, z), f - float3(0.0, 1.0, 0.0)),
-                          ndGrad(ndHash(x + 1, y + 1, z), f - float3(1.0, 1.0, 0.0)), t.x), t.y);
-    float high = lerp(lerp(ndGrad(ndHash(x, y, z + 1), f - float3(0.0, 0.0, 1.0)),
-                           ndGrad(ndHash(x + 1, y, z + 1), f - float3(1.0, 0.0, 1.0)), t.x),
-                      lerp(ndGrad(ndHash(x, y + 1, z + 1), f - float3(0.0, 1.0, 1.0)),
-                           ndGrad(ndHash(x + 1, y + 1, z + 1), f - float3(1.0, 1.0, 1.0)), t.x), t.y);
-    return 0.982 * lerp(low, high, t.z);
-}
-
-float ndPerlin4(float4 p) {
-    float4 whole = floor(p);
-    float4 f = p - whole;
-    float far = 0.0;
-    float near = 0.0;
-    for (int w = 0; w <= 1; w++) {
-        float sides[2];
-        for (int z = 0; z <= 1; z++) {
-            float edges[2];
-            for (int y = 0; y <= 1; y++) {
-                float ends[2];
-                for (int x = 0; x <= 1; x++) {
-                    ends[x] = ndGrad4(ndHash4(int(whole.x) + x, int(whole.y) + y, int(whole.z) + z, int(whole.w) + w),
-                                      f - float4(float(x), float(y), float(z), float(w)));
-                }
-                edges[y] = lerp(ends[0], ends[1], ndFade(f.x));
-            }
-            sides[z] = lerp(edges[0], edges[1], ndFade(f.y));
-        }
-        near = far;
-        far = lerp(sides[0], sides[1], ndFade(f.z));
-    }
-    return 0.8344 * lerp(near, far, ndFade(f.w));
-}
-
-// Noise in 2, 3 or 4 dimensions.
-float ndSpot(float4 p, float dimensions) {
-    if (dimensions < 2.5) return ndPerlin2(p.xy);
-    if (dimensions < 3.5) return ndPerlin(p.xyz);
-    return ndPerlin4(p);
-}
-
-// Layers of noise: 0..1 when even is 1, else their plain sum.
-float ndNoise(float4 p, float dimensions, float detail, float rough, float lacunarity, float even) {
-    float size = 1.0;
-    float strength = 1.0;
-    float total = 0.0;
-    float sum = 0.0;
-    float d = clamp(detail, 0.0, 8.0);
-    int whole = int(floor(d));
-    for (int i = 0; i <= whole; i++) {
-        sum += ndSpot(p * size, dimensions) * strength;
-        total += strength;
-        strength *= rough;
-        size *= lacunarity;
-    }
-    float part = d - floor(d);
-    float more = part > 0.0 ? sum + ndSpot(p * size, dimensions) * strength : sum;
-    if (even < 0.5) return lerp(sum, more, part);
-    return 0.5 * lerp(sum / total, more / (total + strength), part) + 0.5;
-}
-
-// Cells around random points: the cell whose point is nearest (xyz) and the distance to it (w).
-float4 ndVoronoi(float3 p, float randomness, float flat2d) {
-    float3 cell = floor(p);
-    if (flat2d > 0.5) cell.z = 0.0;
-    float3 f = p - cell;
-    float best = 64.0;
-    float3 found = cell;
-    for (int z = -1; z <= 1; z++) {
-        if (flat2d > 0.5 && z != 0) continue;
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                float3 offset = float3(float(x), float(y), float(z));
-                float3 at = offset + (flat2d > 0.5 ? ndCellFlat(cell + offset) : ndCell(cell + offset)) * randomness - f;
-                if (flat2d > 0.5) at.z = 0.0;
-                float d = length(at);
-                if (d < best) {
-                    best = d;
-                    found = cell + offset;
-                }
-            }
-        }
-    }
-    return float4(found, best);
-}
-
-float ndWaveShape(float n, float shape) {
-    if (shape < 0.5) return 0.5 + 0.5 * sin(n - 1.5707963);
-    float t = n / 6.2831853;
-    if (shape < 1.5) return t - floor(t);
-    return abs(t - floor(t + 0.5)) * 2.0;
-}
-
-float ndChecker(float3 p) {
-    float3 q = floor((p + 0.000001) * 0.999999);
-    return ndMod(q.x + q.y + q.z, 2.0) < 0.5 ? 0.0 : 1.0;
-}
-
-// A raised pattern: n turned as if the surface were displaced by height.
-float3 ndBump(float3 n, float3 px, float3 py, float hx, float hy, float strength) {
-    float3 rx = cross(py, n);
-    float3 ry = cross(n, px);
-    float det = dot(px, rx);
-    float3 slope = (det < 0.0 ? -1.0 : 1.0) * (hx * rx + hy * ry);
-    float3 made = celUnit(abs(det) * n - slope);
-    return celUnit(lerp(n, made, saturate(strength)));
-}
-// End of node materials.
-@end
 @end
 
 PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
@@ -805,66 +450,6 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         @for(i in 0..o_inputs)
             if (abs(abs(input.view.w) - float(@{i + 1})) < 0.5) vertexShade = input.input@{i + 1}.rgb;
         @end
-        @if(o_nodes)
-            // A mod's Blender nodes: directions in world space with Blender's axes, then the generated program.
-            float3 nodeN = celUnit(input.nodeN.xyz);
-            float3 nodeT = celUnit(input.nodeT - nodeN * dot(input.nodeT, nodeN));
-            float3 nodeB = cross(nodeN, nodeT) * input.nodeN.w;
-            float3 nodeP = input.nodeP;
-            float3 nodeI = celUnit(nodeT * input.view.x + nodeB * input.view.y + nodeN * input.view.z);
-            float3 nodeLA = nodeT * input.lightA.x + nodeB * input.lightA.y + nodeN * input.lightA.z;
-            float3 nodeLB = nodeT * input.lightB.x + nodeB * input.lightB.y + nodeN * input.lightB.z;
-            float3 nodeCA = input.colA;
-            float3 nodeCB = input.colB;
-            float3 nodeAmbient = vertexShade;
-            if (input.view.w <= 0.0) nodeAmbient = max(vertexShade - input.colA * max(input.lightA.z, 0.0) - input.colB * max(input.lightB.z, 0.0), float3(0.0, 0.0, 0.0));
-            float3 nodeSun = dot(nodeLA, nodeLA) > 0.01 ? celUnit(nodeLA) : float3(0.0, 0.0, 1.0);
-            float2 nodeUV = float2(tc0.x, 1.0 - tc0.y);
-            float4 nodeTexture = float4(ndLinear(texVal0.rgb), texVal0.a);
-            @if(o_node_soft)
-                // The texture without its pixel edges, for bump nodes, which would turn every edge into a ridge.
-                float2 softSize = texSize0;
-                float2 softAt = tc0 * softSize - 0.5;
-                float2 softPart = softAt - floor(softAt);
-                float2 softBack = 1.0 - softPart;
-                float2 softWeights[4];
-                softWeights[0] = softBack * softBack * softBack / 6.0;
-                softWeights[1] = (4.0 - 6.0 * softPart * softPart + 3.0 * softPart * softPart * softPart) / 6.0;
-                softWeights[2] = (4.0 - 6.0 * softBack * softBack + 3.0 * softBack * softBack * softBack) / 6.0;
-                softWeights[3] = softPart * softPart * softPart / 6.0;
-                float4 nodeTextureSoft = float4(0.0, 0.0, 0.0, 0.0);
-                for (int softY = 0; softY < 4; softY++) {
-                    for (int softX = 0; softX < 4; softX++) {
-                        float2 softSpot = (floor(softAt) + float2(float(softX), float(softY)) - 0.5) / softSize;
-                        nodeTextureSoft += g_texture0.SampleLevel(g_sampler0, softSpot, 0.0) * (softWeights[softX].x * softWeights[softY].y);
-                    }
-                }
-                nodeTextureSoft = float4(ndLinear(nodeTextureSoft.rgb), nodeTextureSoft.a);
-            @end
-            float nodeTime = shading[1].z;
-            float nodeFront = dot(nodeN, nodeI) >= 0.0 ? 1.0 : 0.0;
-            float3 nodeBump = celUnit(nodeT * bumpN.x + nodeB * bumpN.y + nodeN * bumpN.z);
-            // What the program sets: its surface (colour, normal, roughness, metal), how much of it there is, the light
-            // it gives off by itself, and alpha, below 0 when it leaves the texture's own.
-            float3 nodeColor = nodeTexture.rgb;
-            float3 nodeNormal = nodeBump;
-            float nodeRough = 1.0;
-            float nodeMetal = 0.0;
-            float nodeLit = 1.0;
-            float3 nodeGlow = float3(0.0, 0.0, 0.0);
-            float nodeAlpha = -1.0;
-            #define nodeLight(n) ndLit(n, nodeLA, nodeLB, nodeCA, nodeCB, nodeAmbient)
-            #define nodeShine(n, r) (materialShine(n, nodeI, celUnit(nodeLA), nodeCA, float3(1.0, 1.0, 1.0), r, 0.0) + materialShine(n, nodeI, celUnit(nodeLB), nodeCB, float3(1.0, 1.0, 1.0), r, 0.0))
-            @{node_code}
-            texVal0.rgb = ndGamma(nodeColor);
-            if (nodeAlpha >= 0.0) {
-                if (nodeAlpha < 0.5) discard;
-                texVal0.a = nodeAlpha;
-            }
-            nodeNormal = celUnit(nodeNormal);
-            bumpN = float3(dot(nodeNormal, nodeT), dot(nodeNormal, nodeB), dot(nodeNormal, nodeN));
-            materialMap = float4(materialMap.r, saturate(nodeRough), saturate(nodeMetal), 1.0);
-        @end
         Relit relit = celShade(vertexShade, bumpN, input.view.xyz, input.lightA, input.lightB, input.colA, input.colB,
                                shading[0]);
         float3 ambientLight = vertexShade;
@@ -935,13 +520,15 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     // TODO discard if alpha is 0?
 
     @if(o_normals)
-        if (dot(input.view.xyz, input.view.xyz) > 0.0001 && any(materialMap != float4(1.0, 1.0, 0.0, 1.0))) {
+        if (dot(input.view.xyz, input.view.xyz) > 0.0001 && any(materialMap.rgb != float3(1.0, 1.0, 0.0))) {
             texel.rgb = materialColor(texel.rgb, relit.shade, ambientLight, bumpN, input.view.xyz, input.lightA,
                                       input.lightB, input.colA, input.colB, materialMap, shading[1].y,
                                       input.view.w > 0.0 ? 1.0 : 0.0);
         }
         texel.rgb = saturate(texel.rgb + relit.glow);
-        @if(o_nodes) texel.rgb = saturate(texel.rgb * nodeLit + ndGamma(nodeGlow));
+        @if(o_textures[0])
+            texel.rgb = addEmission(texel.rgb, g_textureEmission0.Sample(g_samplerEmission0, tc0).rgb);
+        @end
     @end
     @if(o_fog)
         @if(o_alpha)

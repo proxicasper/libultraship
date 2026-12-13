@@ -42,9 +42,7 @@ uint32_t Check(const Ids& ids) {
 }
 
 bool BelongsToTheGame(uint64_t id1) {
-    CCFeatures features;
-    gfx_cc_get_features(0, id1, &features);
-    return ShaderIdUnmask(id1) == -1 && features.node_material == 0;
+    return ShaderIdUnmask(id1) == -1;
 }
 
 void Read() {

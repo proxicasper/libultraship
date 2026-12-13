@@ -98,13 +98,13 @@ struct ColorCombinerKey {
 #endif
 };
 
-#define SHADER_MAX_TEXTURES 16
+#define SHADER_MAX_TEXTURES 9
 #define SHADER_FIRST_TEXTURE 0
 #define SHADER_FIRST_MASK_TEXTURE 2
 #define SHADER_FIRST_REPLACEMENT_TEXTURE 4
 #define SHADER_NORMAL_TEXTURE 6
 #define SHADER_MATERIAL_TEXTURE 7
-#define SHADER_FIRST_NODE_TEXTURE 8 // up to 8 images of a node material
+#define SHADER_EMISSION_TEXTURE 8
 
 struct CCFeatures {
     int c[2][2][4];
@@ -127,7 +127,6 @@ struct CCFeatures {
     bool do_mix[2][2];
     bool color_alpha_same[2];
     int16_t shader_id;
-    uint16_t node_material; // see NodeMaterials.h; 0 for none
 };
 
 void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeatures* cc_features);
@@ -148,26 +147,6 @@ inline bool CCFeaturesUseNormals(const CCFeatures& cc_features) {
         }
     }
     return attributes + 5 <= 16;
-}
-
-// Node materials add three more: the surface's normal and U direction and the position, all in world space.
-inline bool CCFeaturesUseNodes(const CCFeatures& cc_features) {
-    if (cc_features.node_material == 0 || !cc_features.usedTextures[0] || !CCFeaturesUseNormals(cc_features)) {
-        return false;
-    }
-    int attributes = 1 + cc_features.numInputs + (cc_features.opt_fog ? 1 : 0) + (cc_features.opt_grayscale ? 1 : 0);
-    for (int i = 0; i < 2; i++) {
-        if (cc_features.usedTextures[i]) {
-            attributes += 1 + (cc_features.clamp[i][0] ? 1 : 0) + (cc_features.clamp[i][1] ? 1 : 0);
-        }
-    }
-    return attributes + 8 <= 16;
-}
-
-// Bits 40-55 of a default shader's shader_id1, which are otherwise all set, hold its node material.
-constexpr int NODE_MATERIAL_SHIFT = 40;
-inline uint64_t WithNodeMaterial(uint64_t shader_id1, int node_material) {
-    return (shader_id1 | (uint64_t)0xFFFF << NODE_MATERIAL_SHIFT) ^ (uint64_t)(uint16_t)node_material << NODE_MATERIAL_SHIFT;
 }
 
 union Gfx;
@@ -268,9 +247,6 @@ struct LoadedVertex {
     float view[3];    // unit vector towards the eye, model space; zero when nothing needs it
     bool cel;         // cel shaded
     RGBA base;        // the colour without those two lights, for cel shading to add its own
-    float worldPos[3]; // world space, for node materials only
-    float worldNormal[3];
-    float worldView[3]; // towards the eye
     float casterPos[3]; // world space, while shadow casters are collected
     uint8_t clip_rej;
 };
@@ -506,7 +482,6 @@ class Interpreter {
     void ImportTexture(int i, int tile, bool importReplacement);
     void ImportTextureMask(int i, int tile);
     // Binds the map paired with a tile's texture (its path plus `suffix`), or a 1x1 `flat` one.
-    void ImportMapResource(int slot, const std::string* path, const uint8_t* flat, uint32_t cms, uint32_t cmt);
     void ImportTextureMap(int slot, const char* suffix, const uint8_t* flat, int tile, uint32_t cms, uint32_t cmt,
                           bool enabled);
     void CalculateNormalDir(const F3DLight_t*, float coeffs[3]);

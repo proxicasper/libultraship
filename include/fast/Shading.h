@@ -1,7 +1,5 @@
 #pragma once
 
-#include <chrono>
-
 namespace Fast {
 
 // Artist Hub shading: how the default shader lights models (see ShaderUsesNormals).
@@ -14,24 +12,16 @@ struct ShadingSettings {
     float shadow = 0.25f;    // how much darker than the game's ambient light shadows are, 0..1
     float rim = 0.5f;        // light along outlines, 0..1
 
-    // Material maps: <texture>_orm resources in mods. Textures without one look as they always did.
+    // Material maps: <texture>_orm and _glow resources in mods. Textures without one look as they always did.
     bool materials = true;
     float shine = 1.0f; // strength of their reflections
 };
 
 ShadingSettings& GetShadingSettings();
 
-// Time for moving node materials.
-inline float ShadingSeconds() {
-    using namespace std::chrono;
-    const auto now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-    return (float)(now % 3600000) / 1000.0f;
-}
-
-// The settings as the default shader takes them: edge, softness, shadow, rim; 0, shine, seconds, 0.
-// Seconds go round after an hour, so that they stay precise.
+// The settings as the default shader takes them: edge, softness, shadow, rim; 0, shine, 0, 0.
 inline void PackShading(const ShadingSettings& s, float out[8]) {
-    const float values[8] = { s.edge, s.softness, s.shadow, s.rim, 0.0f, s.shine, ShadingSeconds(), 0.0f };
+    const float values[8] = { s.edge, s.softness, s.shadow, s.rim, 0.0f, s.shine, 0.0f, 0.0f };
     for (int i = 0; i < 8; i++) {
         out[i] = values[i];
     }

@@ -42,10 +42,6 @@ class GfxRenderingAPI {
     virtual void ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) = 0;
     // True when this program takes the per-vertex normal and tangent-space light attributes
     // (see CCFeaturesUseNormals) and samples a normal map from texture slot SHADER_NORMAL_TEXTURE.
-    // The number of the node material the program runs, 0 for none.
-    virtual int ShaderNodeMaterial(ShaderProgram* prg) {
-        return 0;
-    }
     virtual bool ShaderUsesNormals(ShaderProgram* prg) {
         return false;
     }
