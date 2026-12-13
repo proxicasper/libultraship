@@ -41,6 +41,7 @@ struct PostFxMetal {
     MTL::RenderPipelineState* casterPipeline = nullptr;
     MTL::DepthStencilState* casterDepthState = nullptr;
     MTL::Texture* shadowMap = nullptr;
+    MTL::Texture* picture = nullptr; // a copy of the game's picture, to read while it is drawn to
     MTL::Texture* shadowDepth = nullptr;
 };
 
@@ -200,8 +201,8 @@ MTL::RenderPipelineState* MakePipeline(MTL::Device* device, int pass) {
         color->setBlendingEnabled(true);
         color->setSourceRGBBlendFactor(MTL::BlendFactorZero);
         color->setDestinationRGBBlendFactor(MTL::BlendFactorSourceColor);
-        color->setSourceAlphaBlendFactor(MTL::BlendFactorZero);
-        color->setDestinationAlphaBlendFactor(MTL::BlendFactorOne);
+        color->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
+        color->setDestinationAlphaBlendFactor(MTL::BlendFactorZero);
     }
     error = nullptr;
     MTL::RenderPipelineState* pipeline = device->newRenderPipelineState(desc, &error);
@@ -277,6 +278,22 @@ bool CopyDepth(MTL::Device* device, MTL::CommandBuffer* commands, MTL::Texture* 
     MTL::BlitCommandEncoder* blit = commands->blitCommandEncoder();
     blit->setLabel(ToNs("Effects Depth Copy"));
     blit->copyFromTexture(from, fx.depth);
+    blit->endEncoding();
+    return true;
+}
+
+// Copies the game's picture into fx.picture.
+bool CopyPicture(MTL::Device* device, MTL::CommandBuffer* commands, MTL::Texture* from, PostFxMetal& fx) {
+    if (fx.picture == nullptr || fx.picture->width() != from->width() || fx.picture->height() != from->height()) {
+        Replace(fx.picture, MakeTexture(device, from->pixelFormat(), (int)from->width(), (int)from->height(),
+                                        MTL::TextureUsageShaderRead));
+    }
+    if (fx.picture == nullptr) {
+        return false;
+    }
+    MTL::BlitCommandEncoder* blit = commands->blitCommandEncoder();
+    blit->setLabel(ToNs("Effects Picture Copy"));
+    blit->copyFromTexture(from, fx.picture);
     blit->endEncoding();
     return true;
 }
@@ -550,19 +567,21 @@ bool GfxRenderingAPIMetal::DrawShadows(int fbId, const ShadowCasters& casters, c
     vertices->release();
 
     // Darken the picture so far.
-    const bool hasDepth = CopyDepth(mDevice, fb.mCommandBuffer, fb.mDepthTexture, fx, w, h);
-    if (hasDepth) {
+    const bool ready = CopyDepth(mDevice, fb.mCommandBuffer, fb.mDepthTexture, fx, w, h) &&
+                       CopyPicture(mDevice, fb.mCommandBuffer, picture.texture, fx);
+    if (ready) {
         const PostFxPass pass = { POSTFX_PASS_SHADOW, POSTFX_OUT, w, h,
-                                  { POSTFX_SHADOW_MAP, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
+                                  { POSTFX_SHADOW_MAP, POSTFX_SOURCE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
         MTL::Texture* textures[POSTFX_TEX_COUNT] = {};
         textures[POSTFX_SHADOW_MAP] = fx.shadowMap;
+        textures[POSTFX_SOURCE] = fx.picture;
         textures[POSTFX_DEPTH] = fx.depth;
         float params[kPostFxParams][4] = {};
         FillShadowParams(s, w, h, params);
         DrawPass(fb.mCommandBuffer, fx, pass, picture.texture, textures, params);
     }
     ResumeEncoder(fbId);
-    return hasDepth || giveUp();
+    return ready || giveUp();
 }
 
 } // namespace Fast

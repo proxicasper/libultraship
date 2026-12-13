@@ -198,6 +198,7 @@ float random(float3 value) {
 struct Relit {
     float3 shade; // replaces the vertex colour's light
     float3 glow;  // added to the finished colour
+    float3 dark;  // the light that is left where something blocks the main one
 };
 
 float3 celUnit(float3 v) {
@@ -261,6 +262,7 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     float3 shadeB = lerp(ca * fill, cb * level, bandB);
     r.shade = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong) * (1.0 - lit)) + lerp(shadeB, shadeA, keyA));
     r.glow = lerp(cb, ca, keyA) * lit * contrast * 0.5 * p.w * outline;
+    r.dark = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong)) + lerp(ca, cb, keyA) * fill);
     return r;
 }
 // Material maps: red occlusion, green roughness, blue metal.
@@ -417,9 +419,13 @@ fragment FragOut fragmentShader(
                 + in.colA * (max(dot(bumpN, in.lightA), 0.0) - max(in.lightA.z, 0.0))
                 + in.colB * (max(dot(bumpN, in.lightB), 0.0) - max(in.lightB.z, 0.0)));
             relit.glow = float3(0.0);
+            bool mainIsA = dot(in.colA - in.colB, float3(0.299, 0.587, 0.114)) >= 0.0;
+            float3 mainLight = mainIsA ? in.colA * max(dot(bumpN, in.lightA), 0.0) : in.colB * max(dot(bumpN, in.lightB), 0.0);
+            relit.dark = max(relit.shade - mainLight, float3(0.0, 0.0, 0.0));
         }
         relit.shade = max(relit.shade - ambientLight * (1.0 - materialMap.x), float3(0.0));
         relit.glow *= 1.0 - materialMap.z;
+        relit.dark = max(relit.dark - ambientLight * (1.0 - materialMap.x), float3(0.0, 0.0, 0.0));
         @for(i in 0..o_inputs)
             if (abs(abs(in.view.w) - float(@{i + 1})) < 0.5) in.input@{i + 1}.xyz = relit.shade;
         @end
@@ -477,6 +483,7 @@ fragment FragOut fragmentShader(
     // TODO discard if alpha is 0?
 
     @if(o_normals)
+        float3 dark = texel.xyz * min(relit.dark / max(relit.shade, float3(0.02, 0.02, 0.02)), float3(1.0, 1.0, 1.0));
         if (dot(in.view.xyz, in.view.xyz) > 0.0001 && any(materialMap.xyz != float3(1.0, 1.0, 0.0))) {
             texel.xyz = materialColor(texel.xyz, relit.shade, ambientLight, bumpN, in.view.xyz, in.lightA, in.lightB,
                                       in.colA, in.colB, materialMap, frameUniforms.shading[1].y,
@@ -484,11 +491,14 @@ fragment FragOut fragmentShader(
         }
         texel.xyz = saturate(texel.xyz + relit.glow);
         @if(o_textures[0])
-            texel.xyz = addEmission(texel.xyz, uTexEmission0.sample(uTexEmission0Smplr, vTexCoordAdj0).xyz);
+            float3 emission = uTexEmission0.sample(uTexEmission0Smplr, vTexCoordAdj0).xyz;
+            texel.xyz = addEmission(texel.xyz, emission);
+            dark = addEmission(dark, emission);
         @end
     @end
 
     @if(o_fog)
+        @if(o_normals) dark = mix(dark, in.fog.xyz, in.fog.w);
         @if(o_alpha)
             texel = float4(mix(texel.xyz, in.fog.xyz, in.fog.w), texel.w);
         @else
@@ -507,6 +517,17 @@ fragment FragOut fragmentShader(
         texel.w *= round(saturate(random(float3(floor(coords), float(frameUniforms.frameCount))) + texel.w - 0.5));
     @end
 
+    // In a solid pixel's alpha: how bright it stays where the main light is blocked, for the shadows Godlight
+    // casts (see shadowTint). 1 for scenery and for what that light doesn't shade.
+    float stays = 1.0;
+    @if(o_normals)
+        bool scenery = abs(abs(in.view.w) - floor(abs(in.view.w) + 0.5)) > 0.1;
+        if (frameUniforms.shading[1].z > 0.5 && !scenery && dot(in.view.xyz, in.view.xyz) > 0.0001 &&
+            dot(in.colA + in.colB, float3(1.0, 1.0, 1.0)) > 0.0) {
+            float3 weights = float3(0.299, 0.587, 0.114);
+            stays = clamp(dot(dark, weights) / max(dot(texel.xyz, weights), 0.004), 0.0, 1.0) * 254.0 / 255.0;
+        }
+    @end
     FragOut out;
     @if(o_alpha)
         @if(o_alpha_threshold)
@@ -515,9 +536,10 @@ fragment FragOut fragmentShader(
         @if(o_invisible)
             texel.w = 0.0;
         @end
+        @if(o_texture_edge && !o_noise && !o_invisible) texel.w = stays;
         out.color = texel;
     @else
-        out.color = float4(texel, 1.0);
+        out.color = float4(texel, stays);
     @end
     @if(o_prim_depth)
         out.depth = drawUniforms.prim_depth;

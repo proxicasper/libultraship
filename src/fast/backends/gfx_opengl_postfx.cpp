@@ -71,6 +71,8 @@ struct PostFxGL {
     // Shadows
     bool shadowsFailed = false;
     GLuint casterProgram = 0, casterVao = 0, casterVbo = 0, shadowFbo = 0, shadowMap = 0, shadowDepth = 0;
+    GLuint picture = 0;
+    int pictureWidth = 0, pictureHeight = 0;
     GLint locView = -1, locNear = -1, locCutOut = -1;
 };
 PostFxGL sFx;
@@ -328,6 +330,19 @@ void CopyDepth(GLuint from, int w, int h) {
     glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
 
+// Copies a framebuffer's picture, so it can be read while it is drawn to.
+void CopyPicture(GLuint from, int w, int h) {
+    if (sFx.pictureWidth != w || sFx.pictureHeight != h) {
+        MakeTexture(sFx.picture, w, h);
+        sFx.pictureWidth = w;
+        sFx.pictureHeight = h;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sFx.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sFx.picture, 0);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
 // One full-screen pass. `textures` holds every texture the passes can name, 0 for those there are none of.
 void DrawPass(const PostFxPass& pass, const GLuint (&textures)[POSTFX_TEX_COUNT],
               const float (&params)[kPostFxParams][4]) {
@@ -482,18 +497,20 @@ bool GfxRenderingAPIOGL::DrawShadows(int fbId, const ShadowCasters& casters, con
 
     // Darken the picture so far.
     CopyDepth(fb.fbo, w, h);
+    CopyPicture(fb.fbo, w, h);
     GLuint textures[POSTFX_TEX_COUNT] = {};
+    textures[POSTFX_SOURCE] = sFx.picture;
     textures[POSTFX_SHADOW_MAP] = sFx.shadowMap;
     textures[POSTFX_DEPTH] = sFx.depth;
     textures[POSTFX_OUT] = fb.clrbuf;
     const PostFxPass pass = { POSTFX_PASS_SHADOW, POSTFX_OUT, w, h,
-                              { POSTFX_SHADOW_MAP, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
+                              { POSTFX_SHADOW_MAP, POSTFX_SOURCE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
     float params[kPostFxParams][4] = {};
     FillShadowParams(s, w, h, params);
     glUseProgram(sFx.program);
     glBindVertexArray(sFx.vao);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_ZERO, GL_SRC_COLOR);
+    glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ONE, GL_ZERO);
     DrawPass(pass, textures, params);
     glDisable(GL_BLEND);
     return true;

@@ -127,6 +127,11 @@ struct CCFeatures {
     bool do_mix[2][2];
     bool color_alpha_same[2];
     int16_t shader_id;
+
+    // Cut-out textures are fully solid wherever they are drawn at all, so they need no blending.
+    bool Blends() const {
+        return opt_alpha && !(opt_texture_edge && !opt_noise && !opt_invisible && shader_id == -1);
+    }
 };
 
 void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeatures* cc_features);

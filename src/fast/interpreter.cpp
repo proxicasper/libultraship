@@ -2551,10 +2551,11 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         mRapi->LoadShader(prg);
         mRenderingState.mShaderProgram = prg;
     }
-    if (use_alpha != mRenderingState.alpha_blend) {
+    const bool blend = use_alpha && !(texture_edge && !use_noise && !invisible && mShaderStack.empty()); // see Blends()
+    if (blend != mRenderingState.alpha_blend) {
         Flush();
-        mRapi->SetUseAlpha(use_alpha);
-        mRenderingState.alpha_blend = use_alpha;
+        mRapi->SetUseAlpha(blend);
+        mRenderingState.alpha_blend = blend;
     }
     uint8_t numInputs;
     bool usedTextures[2];
@@ -2806,7 +2807,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             mBufVbo[mBufVboLen++] = ts_view[i][0];
             mBufVbo[mBufVboLen++] = ts_view[i][1];
             mBufVbo[mBufVboLen++] = ts_view[i][2];
-            mBufVbo[mBufVboLen++] = (float)(cel_shaded ? shade_input : -shade_input);
+            // A quarter on top says it is scenery (see stays in the shader).
+            const bool scenery = shade_input != 0 && (mRsp->extra_geometry_mode & G_EX_SCENERY) != 0;
+            const float which = (float)shade_input + (scenery ? 0.25f : 0.0f);
+            mBufVbo[mBufVboLen++] = cel_shaded ? which : -which;
             for (int k = 0; k < 12; k++) {
                 mBufVbo[mBufVboLen++] = ts_lights[i][k];
             }
@@ -4814,15 +4818,15 @@ void Interpreter::DrawShadows() {
         return;
     }
     const float eyePos[3] = { (float)(eye[0] / eye[3]), (float)(eye[1] / eye[3]), (float)(eye[2] / eye[3]) };
-    // The camera's near and far planes: clip z = a * distance + b, clip w = distance.
-    double clip[2];
-    for (int i = 0; i < 2; i++) {
-        clip[i] = mRsp->P_matrix[3][2];
-        for (int c = 0; c < 3; c++) {
-            clip[i] += (eyePos[c] + fx.camForward[c] * 100.0 * (i + 1)) * mRsp->P_matrix[c][2];
-        }
+    // The camera's near and far planes: depth = a + b / distance. In-between frames blend two cameras, which shrinks
+    // the space they show a little, so clip w is not quite the distance there.
+    double atEye = mRsp->P_matrix[3][2], zStep = 0.0, wStep = 0.0;
+    for (int c = 0; c < 3; c++) {
+        atEye += eyePos[c] * mRsp->P_matrix[c][2];
+        zStep += fx.camForward[c] * mRsp->P_matrix[c][2];
+        wStep += fx.camForward[c] * mRsp->P_matrix[c][3];
     }
-    const double a = (clip[1] - clip[0]) / 100.0, b = clip[0] - a * 100.0;
+    const double a = zStep / wStep, b = atEye / wStep;
     if (a <= 1.0 || b >= 0.0) {
         return;
     }
@@ -4851,8 +4855,18 @@ void Interpreter::CaptureSkyCamera(const float viewProjection[4][4]) {
     RayThrough(inv, 0.0f, 0.0f, f);
     RayThrough(inv, edgeX, 0.0f, r);
     RayThrough(inv, 0.0f, 1.0f, u);
-    const float dr = r[0] * f[0] + r[1] * f[1] + r[2] * f[2];
-    const float du = u[0] * f[0] + u[1] * f[1] + u[2] * f[2];
+    // Measured along clip w, which isn't exactly the way forward in frames between two game frames.
+    float away[3];
+    const float ahead = f[0] * viewProjection[0][3] + f[1] * viewProjection[1][3] + f[2] * viewProjection[2][3];
+    if (ahead < 1e-4f) {
+        fx.haveCamera = false;
+        return;
+    }
+    for (int c = 0; c < 3; c++) {
+        away[c] = viewProjection[c][3] / ahead;
+    }
+    const float dr = r[0] * away[0] + r[1] * away[1] + r[2] * away[2];
+    const float du = u[0] * away[0] + u[1] * away[1] + u[2] * away[2];
     if (dr < 1e-4f || du < 1e-4f) {
         fx.haveCamera = false;
         return;

@@ -137,6 +137,8 @@ struct PostFxD3D11 {
     ComPtr<ID3D11DepthStencilState> casterDepthState;
     ComPtr<ID3D11BlendState> multiply;
     Target shadowMap;
+    Target picture; // a copy of the game's picture, to read while it is drawn to
+    int pictureWidth = 0, pictureHeight = 0;
     ComPtr<ID3D11Texture2D> shadowDepth;
     ComPtr<ID3D11DepthStencilView> shadowDepthView;
 };
@@ -303,8 +305,8 @@ bool InitShadows(ID3D11Device* device, pD3DCompile compile, PostFxD3D11& fx) {
     blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
     blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;
     blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
-    blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
     blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (FAILED(device->CreateBlendState(&blendDesc, fx.multiply.GetAddressOf()))) {
@@ -659,11 +661,18 @@ bool GfxRenderingAPIDX11::DrawShadows(int fbId, const ShadowCasters& casters, co
     // Darken the picture so far. Its depth can't be read while it is still being drawn with.
     mContext->OMSetRenderTargets(0, nullptr, nullptr);
     ok = ok && CopyDepth(mDevice.Get(), mContext.Get(), fb.depth_stencil_srv.Get(), fx, w, h);
+    if (ok && (fx.pictureWidth != w || fx.pictureHeight != h)) {
+        ok = MakeTarget(mDevice.Get(), fx.picture, w, h);
+        fx.pictureWidth = ok ? w : 0;
+        fx.pictureHeight = h;
+    }
     if (ok) {
+        mContext->CopyResource(fx.picture.texture.Get(), picture.texture.Get());
         const PostFxPass pass = { POSTFX_PASS_SHADOW, POSTFX_OUT, w, h,
-                                  { POSTFX_SHADOW_MAP, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
+                                  { POSTFX_SHADOW_MAP, POSTFX_SOURCE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
         ID3D11ShaderResourceView* views[POSTFX_TEX_COUNT] = {};
         views[POSTFX_SHADOW_MAP] = fx.shadowMap.view.Get();
+        views[POSTFX_SOURCE] = fx.picture.view.Get();
         views[POSTFX_DEPTH] = fx.depthView.Get();
         float params[kPostFxParams][4] = {};
         FillShadowParams(s, w, h, params);

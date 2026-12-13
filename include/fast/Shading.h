@@ -15,13 +15,17 @@ struct ShadingSettings {
     // Material maps: <texture>_orm and _glow resources in mods. Textures without one look as they always did.
     bool materials = true;
     float shine = 1.0f; // strength of their reflections
+
+    // Solid pixels say in their alpha how bright they stay without the main light. For the shadows Godlight casts:
+    // in one, a model's own shading goes away. Drawing the shadows sets alpha back to 1.
+    bool keepStays = false;
 };
 
 ShadingSettings& GetShadingSettings();
 
-// The settings as the default shader takes them: edge, softness, shadow, rim; 0, shine, 0, 0.
+// The settings as the default shader takes them: edge, softness, shadow, rim; 0, shine, keepStays, 0.
 inline void PackShading(const ShadingSettings& s, float out[8]) {
-    const float values[8] = { s.edge, s.softness, s.shadow, s.rim, 0.0f, s.shine, 0.0f, 0.0f };
+    const float values[8] = { s.edge, s.softness, s.shadow, s.rim, 0.0f, s.shine, s.keepStays ? 1.0f : 0.0f, 0.0f };
     for (int i = 0; i < 8; i++) {
         out[i] = values[i];
     }

@@ -55,7 +55,7 @@ enum PostFxPassType {
 
 // Shader inputs: 0 input, 1 half-size bloom, 2 quarter-size bloom, 3 HUD snapshot, 4 depth, 5 AO,
 // 6 sky snapshot (the frame right after the skybox was drawn; light in the air for the last pass), 7 godlight.
-// The shadow map is input 0 of the passes that use it.
+// The shadow map is input 0 of the passes that use it; the shadow pass has a copy of the picture as input 1.
 constexpr int kPostFxInputs = 8;
 
 // Shader parameters, packed so the same layout serves every backend:

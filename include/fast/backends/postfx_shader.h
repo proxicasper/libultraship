@@ -436,19 +436,31 @@ float3 shadowTint(float2 uv) {
     float facing = dot(n, P[31].xyz);
     // The game already leaves what faces away from the light dark.
     float lightHere = smoothstep(0.0, 0.25, facing);
-    FX_BRANCH if (lightHere <= 0.0 || P[30].w <= 0.0) {
+    // Models say themselves how bright they stay without the main light (see keepStays in Shading.h). Taking away just
+    // that light leaves no second, shaded side on them in a shadow.
+    float stays = TEX(uTex1, uv).a;
+    bool shaded = stays < 0.998;
+    FX_BRANCH if ((lightHere <= 0.0 && !shaded) || P[30].w <= 0.0) {
         return tint;
     }
     float coarse = shadowPlace(pos).w;
     float texel = P[29].w * (coarse > 0.5 ? 1.0 / P[29].x : 1.0);
     // Off the surface a little, more at a grazing angle, so it doesn't shade itself.
     float3 from = pos + n * texel * (1.0 + 2.0 * (1.0 - saturate(facing))) + P[31].xyz * texel * 1.5;
+    if (shaded) {
+        // Where its triangles turn away from the light a model would shade itself in flat patches: start further out.
+        from += P[31].xyz * (30.0 * (1.0 - lightHere));
+    }
     float4 place = shadowPlace(from);
     if (place.w > 1.5) {
         return tint;
     }
-    float shade = (1.0 - lightReaching(place)) * lightHere * P[30].w;
+    float shade = 1.0 - lightReaching(place);
     shade *= 1.0 - smoothstep(3500.0, 6000.0, length(toEye)); // fades before the map ends
+    if (shaded) {
+        return tint * lerp(1.0, min(stays * 255.0 / 254.0, 1.0), shade * saturate(P[30].w / 0.3));
+    }
+    shade *= lightHere * P[30].w;
     float3 left0 = P[33].rgb / max(P[33].rgb + P[32].rgb * 0.8, float3(0.001, 0.001, 0.001));
     return tint * lerp(float3(1.0, 1.0, 1.0), left0, shade);
 }
