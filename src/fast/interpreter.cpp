@@ -33,6 +33,8 @@
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/PostFx.h"
+#include "fast/ShaderMemory.h"
+#include "fast/FrameStats.h"
 #include "fast/Shading.h"
 #include "fast/NodeMaterials.h"
 #include <chrono>
@@ -143,6 +145,8 @@ void Interpreter::Flush() {
     if (mBufVboLen > 0) {
         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
         mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+        GetFrameStats().drawCalls++;
+        GetFrameStats().triangles += (uint32_t)mBufVboNumTris;
         mBufVboLen = 0;
         mBufVboNumTris = 0;
     }
@@ -153,10 +157,23 @@ ShaderProgram* Interpreter::LookupOrCreateShaderProgram(uint64_t id0, uint64_t i
     if (prg == nullptr) {
         Flush(); // with the program its triangles were written for
         mRapi->UnloadShader(mRenderingState.mShaderProgram);
+        FrameTimer timer(GetFrameStats().shaderMs);
+        GetFrameStats().shadersMade++;
         prg = mRapi->CreateAndLoadNewShader(id0, id1);
         mRenderingState.mShaderProgram = prg;
+        ShaderMemory::Remember(id0, id1);
     }
     return prg;
+}
+
+// A few shaders from earlier sessions each picture, until all of them are ready.
+void Interpreter::BuildShadersAhead() {
+    const auto start = std::chrono::steady_clock::now();
+    std::pair<uint64_t, uint64_t> ids;
+    while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(8) && ShaderMemory::Next(ids)) {
+        LookupOrCreateShaderProgram(ids.first, ids.second);
+        GetFrameStats().shadersAhead++;
+    }
 }
 
 const char* Interpreter::CCMUXtoStr(uint32_t ccmux) {
@@ -517,6 +534,7 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
         return true;
     }
 
+    GetFrameStats().texturesSent++;
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
         it = mTextureCache.lru.front().it;
@@ -5745,6 +5763,11 @@ ShadingSettings& GetShadingSettings() {
     return sSettings;
 }
 
+FrameStats& GetFrameStats() {
+    static FrameStats sStats;
+    return sStats;
+}
+
 PostFxSettings& GetPostFxSettings() {
     static PostFxSettings sSettings;
     return sSettings;
@@ -5912,6 +5935,8 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mRenderingState.viewport = {};
     mRenderingState.scissor = {};
 
+    BuildShadersAhead();
+
     auto dbg = mGfxDebugger;
     g_exec_stack.start((F3DGfx*)commands);
     while (!g_exec_stack.cmd_stack.empty()) {
@@ -5955,6 +5980,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFb);
         }
         if (mPostFx && shownFb >= 0) {
+            FrameTimer timer(GetFrameStats().effectsMs);
             mGfxFrameBuffer = (uintptr_t)mRapi->PostProcess(shownFb, GetPostFxSettings());
         }
     } else if (mFbActive) {

@@ -471,6 +471,7 @@ class Interpreter {
     // private: TODO make these private
     void Flush();
     ShaderProgram* LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1);
+    void BuildShadersAhead();
     ColorCombiner* LookupOrCreateColorCombiner(const ColorCombinerKey& key);
     void ShaderCacheClear();
     // Something else bound textures behind the interpreter's back (a GUI texture upload):

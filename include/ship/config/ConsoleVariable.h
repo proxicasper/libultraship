@@ -209,5 +209,11 @@ class ConsoleVariable {
         }
     };
     std::unordered_map<std::string, std::shared_ptr<CVar>, TransparentStringHash, TransparentStringEqual> mVariables;
+
+  public:
+    /** @brief Every CVar that has been set, by name. */
+    const auto& GetVariables() const {
+        return mVariables;
+    }
 };
 } // namespace Ship
