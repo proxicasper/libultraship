@@ -91,6 +91,11 @@ class GfxRenderingAPI {
     // drawingFbId is the framebuffer the game is drawing to, which carries on afterwards.
     virtual void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) {
     }
+    // Artist Hub: draws the shadow map (settings.shadow says from where) and darkens framebuffer fbId, which the
+    // game is drawing to, where the light doesn't reach. False when it can't, e.g. with MSAA.
+    virtual bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) {
+        return false;
+    }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;
     virtual void SetTextureFilter(FilteringMode mode) = 0;

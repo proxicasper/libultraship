@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "fast/SunShadows.h"
 
 // Artist Hub screen effects: settings the game fills in each frame, read by the
 // interpreter, applied by the rendering backend after the world (and HUD) are drawn.
@@ -48,6 +49,15 @@ struct PostFxSettings {
     float godlightStrength = 0.6f;
     float godlightLength = 0.6f;  // how far the beams reach, in screen heights
     float godlightWeather = 1.0f; // 0..1, set by the game: 0 when it is overcast
+    // Its shadows. The light is set by the game: the sun or moon outdoors, the brighter light of a room indoors.
+    float shadowStrength = 0.8f;
+    float shadowContrast = 1.0f; // 0..1: 0 while no light is the main one (dawn, dusk) or it is overcast
+    float toLight[3] = { 0.0f, 1.0f, 0.0f };
+    float lightColor[3] = { 1.0f, 1.0f, 1.0f };
+    float shadeColor[3] = { 0.4f, 0.4f, 0.4f }; // all other light: what is left in a shadow
+    bool lightBeams = false;                    // the light also shows in the air (outdoors)
+    ShadowLamp lamp;                            // the strongest lamp near the player
+    ShadowFrame shadow;                         // set by the renderer
 
     bool grading = false;
     float saturation = 1.15f;

@@ -17,6 +17,7 @@ enum PostFxTex {
     POSTFX_HUD_SNAPSHOT,
     POSTFX_SKY_SNAPSHOT,
     POSTFX_DEPTH,
+    POSTFX_SHADOW_MAP, // all maps side by side (SunShadows.h)
     // Drawn by the passes. PostFxTexSize gives their sizes.
     POSTFX_HALF0,
     POSTFX_HALF1,
@@ -26,6 +27,8 @@ enum PostFxTex {
     POSTFX_AO1,
     POSTFX_SUN0, // godlight
     POSTFX_SUN1,
+    POSTFX_AIR0, // light in the air
+    POSTFX_AIR1,
     POSTFX_OUT, // the frame with the effects on it
     POSTFX_MENU_HALF,
     POSTFX_MENU0,
@@ -44,12 +47,15 @@ enum PostFxPassType {
     POSTFX_PASS_SUN_MASK,
     POSTFX_PASS_SUN_RAYS,
     POSTFX_PASS_SKY, // the modern sky, drawn while the game draws its own (see DrawSky)
+    POSTFX_PASS_SHADOW, // darkens the game's picture where the light doesn't reach (see DrawShadows)
+    POSTFX_PASS_AIR,
     POSTFX_PASS_COMPOSITE,
     POSTFX_PASS_COUNT,
 };
 
 // Shader inputs: 0 input, 1 half-size bloom, 2 quarter-size bloom, 3 HUD snapshot, 4 depth, 5 AO,
-// 6 sky snapshot (the frame right after the skybox was drawn), 7 godlight.
+// 6 sky snapshot (the frame right after the skybox was drawn; light in the air for the last pass), 7 godlight.
+// The shadow map is input 0 of the passes that use it.
 constexpr int kPostFxInputs = 8;
 
 // Shader parameters, packed so the same layout serves every backend:
@@ -75,7 +81,16 @@ constexpr int kPostFxInputs = 8;
 //            red, orange, yellow, green, aqua, blue, purple, magenta)
 //  P[24] sun position on screen (uv, can be outside it), godlight strength, beam length (screen heights)
 //  P[25] screen width / height, how much of the beam length this pass covers
-constexpr int kPostFxParams = 26;
+//  P[26..28] world position -> (u, v, depth) in the fine shadow map
+//  P[29] coarse shadow map (scale, offset u, offset v), size of a fine map's pixel in the world
+//  P[30] camera position, shadow strength
+//  P[31] direction to the light, strength of the light in the air
+//  P[32] light colour
+//  P[33] colour of all other light
+//  P[34..36] world position -> (u, v, 1) * distance in the lamp's shadow map
+//  P[37] lamp position, radius
+//  P[38] lamp colour, strength of its shadows
+constexpr int kPostFxParams = 39;
 
 struct PostFxPass {
     PostFxPassType type;
@@ -91,6 +106,7 @@ struct PostFxFrame {
     bool hasHudSnapshot;
     bool hasSkySnapshot;
     bool hasDepth;
+    bool hasShadowMap = false;
 };
 
 inline bool PostFxWantsDepth(const PostFxSettings& s) {
@@ -128,6 +144,8 @@ inline void PostFxTexSize(int tex, int w, int h, int& outW, int& outH) {
         case POSTFX_HALF1:
         case POSTFX_SUN0:
         case POSTFX_SUN1:
+        case POSTFX_AIR0:
+        case POSTFX_AIR1:
         case POSTFX_MENU_HALF:
         case POSTFX_MENU_SMOOTH:
             divide = 2;
@@ -202,6 +220,26 @@ inline void FillPostFxParams(const PostFxSettings& s, const PostFxFrame& f, floa
     P[24][1] = sunUv[1];
     P[24][3] = s.godlightLength;
     P[25][0] = (float)f.width / (float)f.height;
+    for (int i = 0; i < 4; i++) {
+        for (int r = 0; r < 3; r++) {
+            P[26 + r][i] = s.shadow.rows[r][i];
+            P[34 + r][i] = s.shadow.lampRows[r][i];
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        P[29][i] = s.shadow.coarse[i];
+        P[30][i] = s.shadow.eye[i];
+        P[31][i] = s.toLight[i];
+        P[32][i] = s.lightColor[i];
+        P[33][i] = s.shadeColor[i];
+        P[37][i] = s.lamp.pos[i];
+        P[38][i] = s.lamp.color[i];
+    }
+    P[29][3] = s.shadow.texel;
+    P[30][3] = s.shadowStrength * s.shadowContrast;
+    P[31][3] = 0.0f;
+    P[37][3] = s.lamp.radius;
+    P[38][3] = s.lamp.strength * s.shadowStrength;
     for (int i = 0; i < 8; i++) {
         P[18 + i / 4][i % 4] = s.mixHue[i];
         P[20 + i / 4][i % 4] = s.mixSaturation[i];
@@ -214,6 +252,17 @@ inline void FillSkyParams(const PostFxSettings& s, int w, int h, float (&P)[kPos
     const PostFxFrame frame = { w, h, true, false, false, false };
     FillPostFxParams(s, frame, P);
     P[1][3] = (float)POSTFX_PASS_SKY;
+}
+
+// The parameters of the pass that darkens what the light doesn't reach, in a picture of w by h.
+inline void FillShadowParams(const PostFxSettings& s, int w, int h, float (&P)[kPostFxParams][4]) {
+    const PostFxFrame frame = { w, h, true, false, false, true };
+    FillPostFxParams(s, frame, P);
+    P[0][0] = 1.0f / (float)w;
+    P[0][1] = 1.0f / (float)h;
+    P[1][3] = (float)POSTFX_PASS_SHADOW;
+    P[2][2] = s.shadow.zNear;
+    P[2][3] = s.shadow.zFar;
 }
 
 // Calls draw(const PostFxPass&, const float (&P)[kPostFxParams][4]) for every pass of this frame, in order.
@@ -284,10 +333,26 @@ template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const Pos
         } else {
             P[24][2] = 0.0f;
         }
+        // Light in the air: how much of the way to each pixel the light reaches.
+        const bool air = f.hasShadowMap && f.hasDepth && s.godlight && s.lightBeams && s.godlightStrength * s.shadowContrast > 0.001f;
+        if (air) {
+            const float zNear = P[2][2], zFar = P[2][3];
+            P[2][2] = s.shadow.zNear;
+            P[2][3] = s.shadow.zFar;
+            run(POSTFX_PASS_AIR, POSTFX_AIR0, POSTFX_DEPTH, 0, 0,
+                { POSTFX_SHADOW_MAP, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth });
+            run(POSTFX_PASS_AO_BLUR, POSTFX_AIR1, POSTFX_AIR0, 1, 0,
+                { POSTFX_AIR0, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth });
+            run(POSTFX_PASS_AO_BLUR, POSTFX_AIR0, POSTFX_AIR1, 0, 1,
+                { POSTFX_AIR1, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth });
+            P[2][2] = zNear;
+            P[2][3] = zFar;
+            P[31][3] = s.godlightStrength * s.shadowContrast;
+        }
         run(POSTFX_PASS_COMPOSITE, POSTFX_OUT, POSTFX_SOURCE, 0, 0,
             { POSTFX_SOURCE, s.bloom ? POSTFX_HALF0 : POSTFX_NONE, s.bloom ? POSTFX_QUARTER0 : POSTFX_NONE,
               f.hasHudSnapshot ? POSTFX_HUD_SNAPSHOT : POSTFX_NONE, depth, ao ? POSTFX_AO0 : POSTFX_NONE,
-              sky, godlight ? POSTFX_SUN1 : POSTFX_NONE });
+              air ? POSTFX_AIR0 : POSTFX_NONE, godlight ? POSTFX_SUN1 : POSTFX_NONE });
     }
 
     // Menu background: the shown frame blurred at a quarter of its size, then smoothed back up

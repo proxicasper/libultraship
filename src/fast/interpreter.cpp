@@ -1858,6 +1858,8 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             }
         }
     }
+    double casterFromClip[4][4];
+    bool haveCasterFromClip = false;
     // Limb matrices (times P) already read in this load, by slot.
     std::unordered_map<uint16_t, std::array<float, 16>> skinMatrices;
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
@@ -1935,6 +1937,28 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                 y += (other[1] - y) * t;
                 z += (other[2] - z) * t;
                 w += (other[3] - w) * t;
+            }
+        }
+
+        if (mCollectCasters) {
+            if (skin == nullptr && blends == nullptr) {
+                const auto& mtx = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
+                for (int c = 0; c < 3; c++) {
+                    d->casterPos[c] = v->ob[0] * mtx[0][c] + v->ob[1] * mtx[1][c] + v->ob[2] * mtx[2][c] + mtx[3][c];
+                }
+            } else {
+                // Moved by several bones: back from where it ended up on screen.
+                haveCasterFromClip = haveCasterFromClip || InvertMatrix(mRsp->P_matrix, casterFromClip);
+                const double clip[4] = { x, y, z, w };
+                double world[4] = {};
+                for (int r = 0; r < 4 && haveCasterFromClip; r++) {
+                    for (int c = 0; c < 4; c++) {
+                        world[c] += clip[r] * casterFromClip[r][c];
+                    }
+                }
+                for (int c = 0; c < 3; c++) {
+                    d->casterPos[c] = fabs(world[3]) > 1e-9 ? (float)(world[c] / world[3]) : 0.0f;
+                }
             }
         }
 
@@ -2333,9 +2357,26 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     // if (rand()%2) return;
 
+    // What the camera can't see can still cast a shadow into the picture.
+    const Caster caster = mCollectCasters && !is_rect ? CasterKind() : Caster::None;
+    if (caster != Caster::None && mCasters.firstObject < 0 && (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0) {
+        mCasters.firstObject = (int)mCasters.solidVertices.size();
+        mCasters.firstObjectCutOut = (int)mCasters.cutOuts.size();
+    }
+    if (caster == Caster::Solid) {
+        for (const LoadedVertex* vertex : v_arr) {
+            mCasters.solidVertices.push_back(
+                { { vertex->casterPos[0], vertex->casterPos[1], vertex->casterPos[2] }, { 0.0f, 0.0f } });
+        }
+    }
+    bool hidden = false;
+
     if (v1->clip_rej & v2->clip_rej & v3->clip_rej) {
         // The whole triangle lies outside the visible area
-        return;
+        hidden = true;
+        if (caster != Caster::CutOut) {
+            return;
+        }
     }
 
     const uint32_t cull_both = get_attr(CULL_BOTH);
@@ -2364,15 +2405,14 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         auto cull_type = mRsp->geometry_mode & cull_both;
 
         if (cull_type == cull_front) {
-            if (cross <= 0) {
-                return;
-            }
+            hidden = hidden || cross <= 0;
         } else if (cull_type == cull_back) {
-            if (cross >= 0) {
-                return;
-            }
+            hidden = hidden || cross >= 0;
         } else if (cull_type == cull_both) {
             // Why is this even an option?
+            return;
+        }
+        if (hidden && caster != Caster::CutOut) {
             return;
         }
     }
@@ -2690,6 +2730,67 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         }
     }
 
+    // Where a vertex lies on texture t, 1 being the whole texture.
+    auto texture_place = [&](int t, const LoadedVertex* vertex, float& u, float& v) {
+        u = vertex->u / 32.0f;
+        v = vertex->v / 32.0f;
+
+        uint32_t uv_tile = effective_tile[t];
+        int shifts = mRdp->texture_tile[uv_tile].shifts;
+        int shiftt = mRdp->texture_tile[uv_tile].shiftt;
+        if (shifts != 0) {
+            if (shifts <= 10) {
+                u /= 1 << shifts;
+            } else {
+                u *= 1 << (16 - shifts);
+            }
+        }
+        if (shiftt != 0) {
+            if (shiftt <= 10) {
+                v /= 1 << shiftt;
+            } else {
+                v *= 1 << (16 - shiftt);
+            }
+        }
+
+        u -= mRdp->texture_tile[uv_tile].uls / 4.0f;
+        v -= mRdp->texture_tile[uv_tile].ult / 4.0f;
+
+        if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
+            // Linear filter adds 0.5f to the coordinates
+            if (!is_rect) {
+                u += 0.5f;
+                v += 0.5f;
+            }
+        }
+        u /= tex_width[t];
+        v /= tex_height[t];
+    };
+
+    if (caster == Caster::CutOut) {
+        const uint32_t texture = usedTextures[0] && mRenderingState.mTextures[0] != nullptr
+                                     ? mRenderingState.mTextures[0]->second.texture_id
+                                     : 0;
+        auto& to = usedTextures[0] ? mCasters.cutOutVertices : mCasters.solidVertices;
+        if (usedTextures[0]) {
+            if (mCasters.cutOuts.empty() || mCasters.cutOuts.back().texture != texture ||
+                mCasters.firstObjectCutOut == (int)mCasters.cutOuts.size()) {
+                mCasters.cutOuts.push_back({ texture, (int)to.size(), 0 });
+            }
+            mCasters.cutOuts.back().count += 3;
+        }
+        for (const LoadedVertex* vertex : v_arr) {
+            float u = 0.0f, v = 0.0f;
+            if (usedTextures[0]) {
+                texture_place(0, vertex, u, v);
+            }
+            to.push_back({ { vertex->casterPos[0], vertex->casterPos[1], vertex->casterPos[2] }, { u, v } });
+        }
+    }
+    if (hidden) {
+        return;
+    }
+
     for (int i = 0; i < 3; i++) {
         float z = v_arr[i]->z, w = v_arr[i]->w;
         if (clip_parameters.z_is_from_0_to_1) {
@@ -2705,40 +2806,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             if (!usedTextures[t]) {
                 continue;
             }
-            float u = v_arr[i]->u / 32.0f;
-            float v = v_arr[i]->v / 32.0f;
-
-            uint32_t uv_tile = effective_tile[t];
-            int shifts = mRdp->texture_tile[uv_tile].shifts;
-            int shiftt = mRdp->texture_tile[uv_tile].shiftt;
-            if (shifts != 0) {
-                if (shifts <= 10) {
-                    u /= 1 << shifts;
-                } else {
-                    u *= 1 << (16 - shifts);
-                }
-            }
-            if (shiftt != 0) {
-                if (shiftt <= 10) {
-                    v /= 1 << shiftt;
-                } else {
-                    v *= 1 << (16 - shiftt);
-                }
-            }
-
-            u -= mRdp->texture_tile[uv_tile].uls / 4.0f;
-            v -= mRdp->texture_tile[uv_tile].ult / 4.0f;
-
-            if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
-                // Linear filter adds 0.5f to the coordinates
-                if (!is_rect) {
-                    u += 0.5f;
-                    v += 0.5f;
-                }
-            }
-
-            mBufVbo[mBufVboLen++] = u / tex_width[t];
-            mBufVbo[mBufVboLen++] = v / tex_height[t];
+            float u, v;
+            texture_place(t, v_arr[i], u, v);
+            mBufVbo[mBufVboLen++] = u;
+            mBufVbo[mBufVboLen++] = v;
 
             bool clampS = tm & (1 << 2 * t);
             bool clampT = tm & (1 << 2 * t + 1);
@@ -4846,12 +4917,72 @@ void RayThrough(const float inv[4][4], float x, float y, float out[3]) {
 }
 } // namespace
 
+void Interpreter::CollectShadowCasters(bool collect, bool objectsOnly) {
+    mCasters.Clear();
+    mCollectCasters = collect && mRendersToFb && !mFbActive;
+    mCasterObjectsOnly = objectsOnly;
+}
+
+// Whether what is being drawn casts a shadow: solid things that hide what is behind them.
+Interpreter::Caster Interpreter::CasterKind() const {
+    const uint32_t mode = mRdp->other_mode_l;
+    if (mFbActive || (mRsp->geometry_mode & G_ZBUFFER) == 0 || (mode & Z_CMP) == 0 || (mode & Z_UPD) == 0 ||
+        (mode & ZMODE_DEC) == ZMODE_DEC || (mode & G_ZS_PRIM) != 0 ||
+        (mCasterObjectsOnly && (mRsp->extra_geometry_mode & G_EX_SCENERY) != 0)) {
+        return Caster::None;
+    }
+    if ((mode & CVG_X_ALPHA) != 0 || (mode & (3U << G_MDSFT_ALPHACOMPARE)) == G_AC_THRESHOLD) {
+        return Caster::CutOut;
+    }
+    const bool seeThrough = ((mode & (3 << 20)) == (G_BL_CLR_MEM << 20) && (mode & (3 << 16)) == (G_BL_1MA << 16)) ||
+                            ((mode & (3 << 22)) == (G_BL_CLR_MEM << 22) && (mode & (3 << 18)) == (G_BL_1MA << 18));
+    return seeThrough ? Caster::None : Caster::Solid;
+}
+
+// Everything solid is on screen: work out the light's view for this drawn frame, and darken what it can't reach.
+void Interpreter::DrawShadows() {
+    PostFxSettings& fx = GetPostFxSettings();
+    fx.shadow.ready = false;
+    const bool collected = mCollectCasters;
+    mCollectCasters = false;
+    if (!collected || mCasters.Empty() || !mPostFx || mFbActive) {
+        return;
+    }
+    Flush();
+    CaptureSkyCamera(mRsp->P_matrix);
+    double eye[4];
+    EyeInModelSpace(mRsp->P_matrix, eye);
+    if (!fx.haveCamera || fabs(eye[3]) < 1e-12) {
+        return;
+    }
+    const float eyePos[3] = { (float)(eye[0] / eye[3]), (float)(eye[1] / eye[3]), (float)(eye[2] / eye[3]) };
+    // The camera's near and far planes: clip z = a * distance + b, clip w = distance.
+    double clip[2];
+    for (int i = 0; i < 2; i++) {
+        clip[i] = mRsp->P_matrix[3][2];
+        for (int c = 0; c < 3; c++) {
+            clip[i] += (eyePos[c] + fx.camForward[c] * 100.0 * (i + 1)) * mRsp->P_matrix[c][2];
+        }
+    }
+    const double a = (clip[1] - clip[0]) / 100.0, b = clip[0] - a * 100.0;
+    if (a <= 1.0 || b >= 0.0) {
+        return;
+    }
+    fx.shadow.zNear = (float)(-b / (1.0 + a));
+    fx.shadow.zFar = (float)(-b / (a - 1.0));
+    FitShadowMaps(fx.shadow, eyePos, fx.camForward, fx.toLight);
+    if (fx.lamp.strength > 0.0f) {
+        FitLampMap(fx.shadow, fx.lamp);
+    }
+    fx.shadow.ready = mRapi->DrawShadows(mRendersToFb ? mGameFb : 0, mCasters, fx);
+}
+
 // The sky snapshot is copied right after the skybox is drawn, so the matrix in use is the
 // camera of this drawn frame (already interpolated). The effects draw their sky with it.
-void Interpreter::CaptureSkyCamera() {
+void Interpreter::CaptureSkyCamera(const float viewProjection[4][4]) {
     PostFxSettings& fx = GetPostFxSettings();
     float inv[4][4];
-    if (!Invert4(mRsp->MP_matrix, inv)) {
+    if (!Invert4(viewProjection, inv)) {
         fx.haveCamera = false;
         return;
     }
@@ -4886,13 +5017,25 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
     gfx->Flush();
     const int skyFb = GetPostFxSettings().skySnapshotFb;
     if (skyFb >= 0 && (int)C0(11, 11) == skyFb) {
-        gfx->CaptureSkyCamera();
+        gfx->CaptureSkyCamera(gfx->mRsp->MP_matrix);
     }
     gfx->CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
     if (skyFb >= 0 && (int)C0(11, 11) == skyFb && GetPostFxSettings().modernSky && GetPostFxSettings().haveCamera) {
         // The modern sky takes the place of the copied one; the game then draws this framebuffer
         // over its own sky, so whatever it draws next blends with it.
         gfx->mRapi->DrawSky(skyFb, gfx->mRendersToFb ? gfx->mGameFb : 0, GetPostFxSettings());
+    }
+    return false;
+}
+
+bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
+    Interpreter* gfx = mInstance.lock().get();
+    F3DGfx* cmd = *cmd0;
+    const uint32_t what = C0(0, 8);
+    if (what == G_SUNSHADOWS_DRAW) {
+        gfx->DrawShadows();
+    } else {
+        gfx->CollectShadowCasters(true, what == G_SUNSHADOWS_COLLECT_OBJECTS);
     }
     return false;
 }
@@ -5449,6 +5592,7 @@ static constexpr UcodeHandler otrHandlers = {
     { OTR_G_EXTRAGEOMETRYMODE,
       { "G_EXTRAGEOMETRYMODE", gfx_extra_geometry_mode_handler_custom } }, // G_EXTRAGEOMETRYMODE (0x3a)
     { OTR_G_COPYFB, { "G_COPYFB", gfx_copy_fb_handler_custom } },          // G_COPYFB (0x3b)
+    { OTR_G_SUNSHADOWS, { "G_SUNSHADOWS", gfx_sun_shadows_handler_custom } },
     { OTR_G_IMAGERECT, { "G_IMAGERECT", gfx_image_rect_handler_custom } }, // G_IMAGERECT (0x3c)
     { OTR_G_DL_INDEX, { "G_DL_INDEX", gfx_dl_index_handler } },            // G_DL_INDEX (0x3d)
     { OTR_G_READFB, { "G_READFB", gfx_read_fb_handler_custom } },          // G_READFB (0x3e)
@@ -5851,6 +5995,8 @@ void Interpreter::StartFrame() {
             fx.menuBackdrop = 0;
         }
         mPostFx = fx.runEffects || fx.menuBlur;
+        // Paused, the last frame stays on screen, and its shadow map with it.
+        fx.shadow.ready = fx.shadow.ready && fx.freezeDepth;
     }
     if (!ViewportMatchesRendererResolution() || mMsaaLevel > 1 || mPostFx) {
         mRendersToFb = true;

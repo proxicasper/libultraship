@@ -121,6 +121,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void* GetFramebufferTextureId(int fbId) override;
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
+    bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
     void RestoreGameState(const D3D11_VIEWPORT* viewport);
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;

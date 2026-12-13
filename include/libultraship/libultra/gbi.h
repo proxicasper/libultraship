@@ -188,6 +188,7 @@
 #define G_SETGRAYSCALE 0x39
 #define G_EXTRAGEOMETRYMODE 0x3a
 #define G_COPYFB 0x3b
+#define G_SUNSHADOWS 0x4b
 #define G_IMAGERECT 0x3c
 #define G_DL_INDEX 0x3d
 #define G_READFB 0x3e
@@ -2795,6 +2796,19 @@ typedef union Gfx {
                                                                                                                      \
         _g->words.w0 = _SHIFTL(G_COPYFB, 24, 8) | _SHIFTL(dst, 11, 11) | _SHIFTL(src, 0, 11) | _SHIFTL(once, 22, 1); \
         _g->words.w1 = (uintptr_t)copiedPtr;                                                                         \
+    }
+
+// Artist Hub: shadows cast by the main light. Collect what casts them while the world is drawn, then draw them
+// onto what is on screen so far.
+#define G_SUNSHADOWS_DRAW 0
+#define G_SUNSHADOWS_COLLECT 1         // everything solid casts a shadow
+#define G_SUNSHADOWS_COLLECT_OBJECTS 2 // everything but the scenery (G_EX_SCENERY), for rooms with a ceiling
+#define gDPSunShadows(pkt, what)                                                        \
+    {                                                                                   \
+        Gfx* _g = (Gfx*)(pkt);                                                          \
+                                                                                        \
+        _g->words.w0 = _SHIFTL(G_SUNSHADOWS, 24, 8) | _SHIFTL(what, 0, 8);              \
+        _g->words.w1 = 0;                                                               \
     }
 
 // Read the framebuffer's texture to a cpu memory location as RGBA16

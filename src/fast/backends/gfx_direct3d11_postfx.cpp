@@ -3,6 +3,8 @@
 // it is shown. The passes are listed in postfx_passes.h and the shader is in postfx_shader.h.
 #ifdef ENABLE_DX11
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -25,7 +27,7 @@ namespace {
 // In front of the shared shader (postfx_shader.h). One pixel shader is compiled per pass (PASS).
 const char* kPostFxHlslHead = R"HLSL(
 cbuffer PostFxCB : register(b3) {
-    float4 P[26];
+    float4 P[39];
 }
 Texture2D uTex0 : register(t0);
 Texture2D uTex1 : register(t1);
@@ -52,6 +54,42 @@ void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2
 
 float4 PSMain(float4 position : SV_Position, float2 vUv : TEXCOORD0) : SV_Target {
     return postFxMain(vUv, position.xy);
+}
+)HLSL";
+
+// Draws what casts shadows into the shadow map, as seen from the light.
+const char* kCasterHlsl = R"HLSL(
+cbuffer CasterCB : register(b3) {
+    float4 uView[4]; // ShadowMapView: across, depth
+    float4 uNear;    // x: zNear, y: 1 for cut-outs
+}
+Texture2D uTex : register(t0);
+SamplerState uSampler : register(s0);
+
+struct Caster {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    float depth : TEXCOORD1;
+};
+
+Caster VSMain(float3 pos : POSITION, float2 uv : TEXCOORD) {
+    Caster result;
+    float4 p = float4(pos, 1.0);
+    float w = dot(uView[2], p);
+    result.uv = uv;
+    // Whatever is nearer to the sun than the map reaches still casts its shadow.
+    result.depth = max(dot(uView[3], p), 0.0);
+    // Row 0 of the map is v = 0, at the top.
+    result.position = float4(dot(uView[0], p) * 2.0 - w, w - dot(uView[1], p) * 2.0,
+                             uNear.x > 0.0 ? w - uNear.x : result.depth * w, w);
+    return result;
+}
+
+float4 PSMain(Caster input) : SV_Target {
+    if (uNear.y > 0.5) {
+        clip(uTex.Sample(uSampler, input.uv).a - 0.5);
+    }
+    return float4(input.depth, 0.0, 0.0, 1.0);
 }
 )HLSL";
 
@@ -86,13 +124,27 @@ struct PostFxD3D11 {
     int depthWidth = 0, depthHeight = 0;
     ComPtr<ID3D11Texture2D> depth;
     ComPtr<ID3D11ShaderResourceView> depthView;
+
+    // Shadows
+    bool shadowsReady = false;
+    bool shadowsFailed = false;
+    ComPtr<ID3D11VertexShader> casterVertexShader;
+    ComPtr<ID3D11PixelShader> casterPixelShader;
+    ComPtr<ID3D11InputLayout> casterLayout;
+    ComPtr<ID3D11Buffer> casterParams;
+    ComPtr<ID3D11Buffer> casterVertices;
+    size_t casterRoom = 0; // vertices that fit
+    ComPtr<ID3D11DepthStencilState> casterDepthState;
+    ComPtr<ID3D11BlendState> multiply;
+    Target shadowMap;
+    ComPtr<ID3D11Texture2D> shadowDepth;
+    ComPtr<ID3D11DepthStencilView> shadowDepthView;
 };
 
 namespace {
 
-bool CompileShader(pD3DCompile compile, const char* entry, const char* profile, int pass, ComPtr<ID3DBlob>& blob) {
-    const std::string source = std::string(kPostFxHlslHead) + kPostFxShaderSky + kPostFxShaderGrade +
-                               kPostFxShaderMain + kPostFxHlslTail;
+bool CompileSource(pD3DCompile compile, const std::string& source, const char* entry, const char* profile, int pass,
+                   ComPtr<ID3DBlob>& blob) {
     const std::string passText = std::to_string(pass);
     const D3D_SHADER_MACRO macros[] = { { "PASS", passText.c_str() }, { nullptr, nullptr } };
     ComPtr<ID3DBlob> errors;
@@ -104,6 +156,13 @@ bool CompileShader(pD3DCompile compile, const char* entry, const char* profile, 
         return false;
     }
     return true;
+}
+
+bool CompileShader(pD3DCompile compile, const char* entry, const char* profile, int pass, ComPtr<ID3DBlob>& blob) {
+    return CompileSource(compile,
+                         std::string(kPostFxHlslHead) + kPostFxShaderSky + kPostFxShaderGrade + kPostFxShaderMain +
+                             kPostFxHlslTail,
+                         entry, profile, pass, blob);
 }
 
 bool InitEffects(ID3D11Device* device, pD3DCompile compile, PostFxD3D11& fx) {
@@ -192,6 +251,126 @@ bool CopyDepth(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11ShaderR
         fx.depthHeight = h;
     }
     context->CopyResource(fx.depth.Get(), source.Get());
+    return true;
+}
+
+struct CasterParams {
+    float view[4][4];
+    float near_[4];
+};
+
+bool InitShadows(ID3D11Device* device, pD3DCompile compile, PostFxD3D11& fx) {
+    ComPtr<ID3DBlob> vertexBlob, pixelBlob;
+    if (!CompileSource(compile, kCasterHlsl, "VSMain", "vs_4_0", -1, vertexBlob) ||
+        !CompileSource(compile, kCasterHlsl, "PSMain", "ps_4_0", -1, pixelBlob) ||
+        FAILED(device->CreateVertexShader(vertexBlob->GetBufferPointer(), vertexBlob->GetBufferSize(), nullptr,
+                                          fx.casterVertexShader.GetAddressOf())) ||
+        FAILED(device->CreatePixelShader(pixelBlob->GetBufferPointer(), pixelBlob->GetBufferSize(), nullptr,
+                                         fx.casterPixelShader.GetAddressOf()))) {
+        return false;
+    }
+    const D3D11_INPUT_ELEMENT_DESC elements[2] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(ShadowCasters::Vertex, pos),
+          D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(ShadowCasters::Vertex, uv), D3D11_INPUT_PER_VERTEX_DATA,
+          0 },
+    };
+    if (FAILED(device->CreateInputLayout(elements, 2, vertexBlob->GetBufferPointer(), vertexBlob->GetBufferSize(),
+                                         fx.casterLayout.GetAddressOf()))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC bufferDesc = {};
+    bufferDesc.ByteWidth = sizeof(CasterParams);
+    bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+    bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateBuffer(&bufferDesc, nullptr, fx.casterParams.GetAddressOf()))) {
+        return false;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC depthDesc = {};
+    depthDesc.DepthEnable = true;
+    depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    depthDesc.DepthFunc = D3D11_COMPARISON_LESS;
+    if (FAILED(device->CreateDepthStencilState(&depthDesc, fx.casterDepthState.GetAddressOf()))) {
+        return false;
+    }
+
+    // Picture = picture * what the pass returns.
+    D3D11_BLEND_DESC blendDesc = {};
+    blendDesc.RenderTarget[0].BlendEnable = true;
+    blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;
+    blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device->CreateBlendState(&blendDesc, fx.multiply.GetAddressOf()))) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = kShadowMaps * kShadowMapSize;
+    desc.Height = kShadowMapSize;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, fx.shadowMap.texture.GetAddressOf())) ||
+        FAILED(device->CreateRenderTargetView(fx.shadowMap.texture.Get(), nullptr,
+                                              fx.shadowMap.target.GetAddressOf())) ||
+        FAILED(device->CreateShaderResourceView(fx.shadowMap.texture.Get(), nullptr,
+                                                fx.shadowMap.view.GetAddressOf()))) {
+        return false;
+    }
+    desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, fx.shadowDepth.GetAddressOf())) &&
+           SUCCEEDED(device->CreateDepthStencilView(fx.shadowDepth.Get(), nullptr, fx.shadowDepthView.GetAddressOf()));
+}
+
+// Puts the vertices of everything that casts shadows into the vertex buffer: solid ones first, then the cut-outs.
+bool UploadCasters(ID3D11Device* device, ID3D11DeviceContext* context, const ShadowCasters& casters, PostFxD3D11& fx) {
+    const size_t solid = casters.solidVertices.size(), cutOut = casters.cutOutVertices.size();
+    if (solid + cutOut > fx.casterRoom) {
+        D3D11_BUFFER_DESC desc = {};
+        desc.ByteWidth = (UINT)((solid + cutOut) * 3 / 2 * sizeof(ShadowCasters::Vertex));
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        fx.casterRoom = 0;
+        if (FAILED(device->CreateBuffer(&desc, nullptr, fx.casterVertices.ReleaseAndGetAddressOf()))) {
+            return false;
+        }
+        fx.casterRoom = (solid + cutOut) * 3 / 2;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(fx.casterVertices.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    auto* to = (ShadowCasters::Vertex*)mapped.pData;
+    std::copy(casters.solidVertices.begin(), casters.solidVertices.end(), to);
+    std::copy(casters.cutOutVertices.begin(), casters.cutOutVertices.end(), to + solid);
+    context->Unmap(fx.casterVertices.Get(), 0);
+    return true;
+}
+
+bool SetCasterParams(ID3D11DeviceContext* context, PostFxD3D11& fx, const ShadowMapView& view, bool cutOut) {
+    CasterParams params = {};
+    memcpy(params.view, view.across, sizeof(view.across));
+    memcpy(params.view[3], view.depth, sizeof(view.depth));
+    params.near_[0] = view.zNear;
+    params.near_[1] = cutOut ? 1.0f : 0.0f;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(fx.casterParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    memcpy(mapped.pData, &params, sizeof(params));
+    context->Unmap(fx.casterParams.Get(), 0);
     return true;
 }
 
@@ -314,6 +493,7 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
     views[POSTFX_HUD_SNAPSHOT] = snapshotOf(s.hudSnapshotFb);
     views[POSTFX_SKY_SNAPSHOT] = PostFxWantsSky(s) ? snapshotOf(s.skySnapshotFb) : nullptr;
     views[POSTFX_DEPTH] = hasDepth ? fx.depthView.Get() : nullptr;
+    views[POSTFX_SHADOW_MAP] = s.shadow.ready ? fx.shadowMap.view.Get() : nullptr;
 
     D3D11_VIEWPORT previousViewport = {};
     UINT viewportCount = 1;
@@ -326,7 +506,8 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
                                 effects,
                                 views[POSTFX_HUD_SNAPSHOT] != nullptr,
                                 views[POSTFX_SKY_SNAPSHOT] != nullptr,
-                                hasDepth };
+                                hasDepth,
+                                views[POSTFX_SHADOW_MAP] != nullptr };
     RunPostFxPasses(s, frame, [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
         ok = ok && DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, fx.targets[pass.target].target.Get(),
                             views, params);
@@ -396,6 +577,106 @@ void GfxRenderingAPIDX11::DrawSky(int fbId, int drawingFbId, const PostFxSetting
         SPDLOG_ERROR("[effects] screen effects disabled: the sky could not be drawn");
     }
     RestoreGameState(viewportCount > 0 ? &previousViewport : nullptr);
+}
+
+bool GfxRenderingAPIDX11::DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& s) {
+    const FramebufferDX11& fb = mFrameBuffers[fbId];
+    const TextureData& picture = mTextures[fb.texture_id];
+    const int w = (int)picture.width, h = (int)picture.height;
+    if (!mPostFx) {
+        mPostFx = std::make_shared<PostFxD3D11>();
+    }
+    PostFxD3D11& fx = *mPostFx;
+    if (fx.failed || fx.shadowsFailed || !fb.render_target_view || !fb.depth_stencil_srv || fb.msaa_level > 1 || w < 16 ||
+        h < 16) {
+        return false;
+    }
+    auto giveUp = [&]() {
+        fx.shadowsFailed = true;
+        SPDLOG_ERROR("[effects] shadows disabled: setup failed");
+        return false;
+    };
+    if (!fx.initialized) {
+        fx.initialized = true;
+        if (!InitEffects(mDevice.Get(), mD3dCompile, fx)) {
+            fx.failed = true;
+            return giveUp();
+        }
+    }
+    if (!fx.shadowsReady) {
+        if (!InitShadows(mDevice.Get(), mD3dCompile, fx)) {
+            return giveUp();
+        }
+        fx.shadowsReady = true;
+    }
+    if (!UploadCasters(mDevice.Get(), mContext.Get(), casters, fx)) {
+        return giveUp();
+    }
+
+    D3D11_VIEWPORT previousViewport = {};
+    UINT viewportCount = 1;
+    mContext->RSGetViewports(&viewportCount, &previousViewport);
+
+    // The shadow map, both sides of every triangle.
+    ID3D11ShaderResourceView* const noInputs[kPostFxInputs] = {};
+    mContext->PSSetShaderResources(0, kPostFxInputs, noInputs);
+    const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    mContext->OMSetRenderTargets(1, fx.shadowMap.target.GetAddressOf(), fx.shadowDepthView.Get());
+    mContext->ClearRenderTargetView(fx.shadowMap.target.Get(), white);
+    mContext->ClearDepthStencilView(fx.shadowDepthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    const UINT stride = sizeof(ShadowCasters::Vertex), offset = 0;
+    mContext->IASetInputLayout(fx.casterLayout.Get());
+    mContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    mContext->IASetVertexBuffers(0, 1, fx.casterVertices.GetAddressOf(), &stride, &offset);
+    mContext->VSSetShader(fx.casterVertexShader.Get(), nullptr, 0);
+    mContext->PSSetShader(fx.casterPixelShader.Get(), nullptr, 0);
+    mContext->VSSetConstantBuffers(3, 1, fx.casterParams.GetAddressOf());
+    mContext->PSSetConstantBuffers(3, 1, fx.casterParams.GetAddressOf());
+    mContext->RSSetState(fx.rasterizer.Get());
+    mContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    mContext->OMSetDepthStencilState(fx.casterDepthState.Get(), 0);
+    bool ok = true;
+    for (int map = 0; ok && map < (s.lamp.strength > 0.0f ? 3 : 2); map++) {
+        const ShadowMapView view = GetShadowMapView(s.shadow, s.lamp, casters, map);
+        const D3D11_VIEWPORT viewport = { (float)(map * kShadowMapSize), 0.0f, (float)kShadowMapSize,
+                                          (float)kShadowMapSize,         0.0f, 1.0f };
+        mContext->RSSetViewports(1, &viewport);
+        ok = SetCasterParams(mContext.Get(), fx, view, false);
+        mContext->Draw((UINT)view.solidCount, (UINT)view.firstSolid);
+        if (view.firstCutOut >= casters.cutOuts.size()) {
+            continue;
+        }
+        ok = ok && SetCasterParams(mContext.Get(), fx, view, true);
+        for (size_t i = view.firstCutOut; i < casters.cutOuts.size(); i++) {
+            const ShadowCasters::CutOut& batch = casters.cutOuts[i];
+            const TextureData& texture = mTextures[batch.texture];
+            mContext->PSSetShaderResources(0, 1, texture.resource_view.GetAddressOf());
+            mContext->PSSetSamplers(0, 1, texture.sampler_state.GetAddressOf());
+            mContext->Draw((UINT)batch.count, (UINT)(casters.solidVertices.size() + batch.first));
+        }
+    }
+
+    // Darken the picture so far. Its depth can't be read while it is still being drawn with.
+    mContext->OMSetRenderTargets(0, nullptr, nullptr);
+    ok = ok && CopyDepth(mDevice.Get(), mContext.Get(), fb.depth_stencil_srv.Get(), fx, w, h);
+    if (ok) {
+        const PostFxPass pass = { POSTFX_PASS_SHADOW, POSTFX_OUT, w, h,
+                                  { POSTFX_SHADOW_MAP, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
+        ID3D11ShaderResourceView* views[POSTFX_TEX_COUNT] = {};
+        views[POSTFX_SHADOW_MAP] = fx.shadowMap.view.Get();
+        views[POSTFX_DEPTH] = fx.depthView.Get();
+        float params[kPostFxParams][4] = {};
+        FillShadowParams(s, w, h, params);
+        BeginPasses(mContext.Get(), fx);
+        mContext->OMSetBlendState(fx.multiply.Get(), nullptr, 0xFFFFFFFF);
+        ok = DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, fb.render_target_view.Get(), views, params);
+    }
+    ID3D11Buffer* const noBuffer = nullptr;
+    mContext->VSSetConstantBuffers(3, 1, &noBuffer);
+    mContext->PSSetConstantBuffers(3, 1, &noBuffer);
+    mLastVertexBufferStride = 0; // another vertex buffer was set
+    RestoreGameState(viewportCount > 0 ? &previousViewport : nullptr);
+    return ok || giveUp();
 }
 
 } // namespace Fast

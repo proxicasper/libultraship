@@ -75,6 +75,7 @@ constexpr int8_t RDP_G_LOADBLOCK_WIDE = OPCODE(0x47);
 constexpr int8_t RDP_G_VTX_WIDE = OPCODE(0x48);
 constexpr int8_t RDP_G_TRI1_WIDE = OPCODE(0x49);
 constexpr int8_t RDP_G_SETTILESIZE_LERP = OPCODE(0x4a);
+constexpr int8_t OTR_G_SUNSHADOWS = OPCODE(0x4b);
 
 /*
  * The following commands are the "generated" RDP commands; the user
@@ -212,6 +213,9 @@ constexpr int8_t RDP_G_SETTILESIZE_LERP = OPCODE(0x4a);
 #define G_EX_INVERT_CULLING 0x00000001
 #define G_EX_ALWAYS_EXECUTE_BRANCH 0x00000002
 #define G_EX_SCENERY 0x00000004 // drawing a room: cel shading leaves it alone unless asked
+#define G_SUNSHADOWS_DRAW 0
+#define G_SUNSHADOWS_COLLECT 1         // everything solid casts a shadow
+#define G_SUNSHADOWS_COLLECT_OBJECTS 2 // everything but the scenery (G_EX_SCENERY), for rooms with a ceiling
 
 /*
  * G_SETIMG fmt: set image formats

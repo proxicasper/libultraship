@@ -5,6 +5,8 @@
 
 #include "fast/backends/gfx_metal.h"
 
+#include <cstddef>
+#include <cstring>
 #include <string>
 
 #include <Metal/Metal.hpp>
@@ -32,6 +34,14 @@ struct PostFxMetal {
 
     int depthWidth = 0, depthHeight = 0;
     MTL::Texture* depth = nullptr;
+
+    // Shadows
+    bool shadowsReady = false;
+    bool shadowsFailed = false;
+    MTL::RenderPipelineState* casterPipeline = nullptr;
+    MTL::DepthStencilState* casterDepthState = nullptr;
+    MTL::Texture* shadowMap = nullptr;
+    MTL::Texture* shadowDepth = nullptr;
 };
 
 namespace {
@@ -99,6 +109,57 @@ fragment float4 postFxFragment(PostFxVertex in [[stage_in]], constant float4* pa
 }
 )MSL";
 
+// Draws what casts shadows into the shadow map, as seen from the light.
+const char* kCasterMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct CasterParams {
+    float4 view[4]; // ShadowMapView: across, depth
+    float4 near;    // x: zNear, y: 1 for cut-outs
+};
+
+struct CasterVertex {
+    packed_float3 pos;
+    packed_float2 uv;
+};
+
+struct Caster {
+    float4 position [[position]];
+    float2 uv;
+    float depth;
+};
+
+vertex Caster casterVertex(uint id [[vertex_id]], const device CasterVertex* vertices [[buffer(0)]],
+                           constant CasterParams& params [[buffer(1)]]) {
+    Caster out;
+    float4 p = float4(float3(vertices[id].pos), 1.0);
+    float w = dot(params.view[2], p);
+    out.uv = float2(vertices[id].uv);
+    // Whatever is nearer to the sun than the map reaches still casts its shadow.
+    out.depth = max(dot(params.view[3], p), 0.0);
+    // Row 0 of the map is v = 0, at the top.
+    out.position = float4(dot(params.view[0], p) * 2.0 - w, w - dot(params.view[1], p) * 2.0,
+                          params.near.x > 0.0 ? w - params.near.x : out.depth * w, w);
+    return out;
+}
+
+fragment float4 casterFragment(Caster in [[stage_in]], constant CasterParams& params [[buffer(0)]],
+                               texture2d<float> cutOut [[texture(0)]], sampler cutOutSampler [[sampler(0)]]) {
+    if (params.near.y > 0.5 && cutOut.sample(cutOutSampler, in.uv).a < 0.5) {
+        discard_fragment();
+    }
+    return float4(in.depth, 0.0, 0.0, 1.0);
+}
+)MSL";
+
+struct CasterParams {
+    float view[4][4];
+    float zNear;
+    float cutOut;
+    float unused[2];
+};
+
 NS::String* ToNs(const char* text) {
     return NS::String::string(text, NS::UTF8StringEncoding);
 }
@@ -133,6 +194,15 @@ MTL::RenderPipelineState* MakePipeline(MTL::Device* device, int pass) {
     desc->setVertexFunction(vertexFunction);
     desc->setFragmentFunction(fragmentFunction);
     desc->colorAttachments()->object(0)->setPixelFormat(kColorFormat);
+    if (pass == POSTFX_PASS_SHADOW) {
+        // Picture = picture * what the pass returns.
+        MTL::RenderPipelineColorAttachmentDescriptor* color = desc->colorAttachments()->object(0);
+        color->setBlendingEnabled(true);
+        color->setSourceRGBBlendFactor(MTL::BlendFactorZero);
+        color->setDestinationRGBBlendFactor(MTL::BlendFactorSourceColor);
+        color->setSourceAlphaBlendFactor(MTL::BlendFactorZero);
+        color->setDestinationAlphaBlendFactor(MTL::BlendFactorOne);
+    }
     error = nullptr;
     MTL::RenderPipelineState* pipeline = device->newRenderPipelineState(desc, &error);
     if (pipeline == nullptr) {
@@ -158,12 +228,66 @@ bool InitEffects(MTL::Device* device, PostFxMetal& fx) {
     return fx.noTexture != nullptr && fx.noDepth != nullptr;
 }
 
+bool InitShadows(MTL::Device* device, PostFxMetal& fx) {
+    NS::Error* error = nullptr;
+    MTL::Library* library = device->newLibrary(ToNs(kCasterMsl), nullptr, &error);
+    if (library == nullptr) {
+        SPDLOG_ERROR("[effects] shadow shader failed to compile: {}",
+                     error != nullptr ? error->localizedDescription()->utf8String() : "no details");
+        return false;
+    }
+    MTL::Function* vertexFunction = library->newFunction(ToNs("casterVertex"));
+    MTL::Function* fragmentFunction = library->newFunction(ToNs("casterFragment"));
+    MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+    desc->setVertexFunction(vertexFunction);
+    desc->setFragmentFunction(fragmentFunction);
+    desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatR16Unorm);
+    desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+    fx.casterPipeline = device->newRenderPipelineState(desc, &error);
+    desc->release();
+    vertexFunction->release();
+    fragmentFunction->release();
+    library->release();
+
+    MTL::DepthStencilDescriptor* depthDesc = MTL::DepthStencilDescriptor::alloc()->init();
+    depthDesc->setDepthCompareFunction(MTL::CompareFunctionLess);
+    depthDesc->setDepthWriteEnabled(true);
+    fx.casterDepthState = device->newDepthStencilState(depthDesc);
+    depthDesc->release();
+
+    const int w = kShadowMaps * kShadowMapSize, h = kShadowMapSize;
+    fx.shadowMap = MakeTexture(device, MTL::PixelFormatR16Unorm, w, h,
+                               MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
+    fx.shadowDepth = MakeTexture(device, MTL::PixelFormatDepth32Float, w, h, MTL::TextureUsageRenderTarget);
+    return fx.casterPipeline != nullptr && fx.casterDepthState != nullptr && fx.shadowMap != nullptr &&
+           fx.shadowDepth != nullptr;
+}
+
+// The game's depth, in a texture of our own: it can't be read while it is being drawn with, and it is kept while
+// the game is paused.
+bool CopyDepth(MTL::Device* device, MTL::CommandBuffer* commands, MTL::Texture* from, PostFxMetal& fx, int w, int h) {
+    if (fx.depthWidth != w || fx.depthHeight != h) {
+        Replace(fx.depth, MakeTexture(device, MTL::PixelFormatDepth32Float, w, h, MTL::TextureUsageShaderRead));
+        fx.depthWidth = w;
+        fx.depthHeight = h;
+    }
+    if (fx.depth == nullptr) {
+        return false;
+    }
+    MTL::BlitCommandEncoder* blit = commands->blitCommandEncoder();
+    blit->setLabel(ToNs("Effects Depth Copy"));
+    blit->copyFromTexture(from, fx.depth);
+    blit->endEncoding();
+    return true;
+}
+
 // One full-screen pass into `target`, reading from `textures`.
 void DrawPass(MTL::CommandBuffer* commands, const PostFxMetal& fx, const PostFxPass& pass, MTL::Texture* target,
               MTL::Texture* const (&textures)[POSTFX_TEX_COUNT], const float (&params)[kPostFxParams][4]) {
     MTL::RenderPassDescriptor* desc = MTL::RenderPassDescriptor::renderPassDescriptor();
     desc->colorAttachments()->object(0)->setTexture(target);
-    desc->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
+    desc->colorAttachments()->object(0)->setLoadAction(pass.type == POSTFX_PASS_SHADOW ? MTL::LoadActionLoad
+                                                                                 : MTL::LoadActionDontCare);
     desc->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
     MTL::RenderCommandEncoder* encoder = commands->renderCommandEncoder(desc);
     encoder->setLabel(ToNs("Effects Pass"));
@@ -246,19 +370,7 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
     if (wantDepth && s.freezeDepth) {
         hasDepth = fx.depth != nullptr && fx.depthWidth == w && fx.depthHeight == h;
     } else if (wantDepth && fb.mHasDepthBuffer && fb.mDepthTexture != nullptr && fb.mMsaaLevel <= 1) {
-        if (fx.depthWidth != w || fx.depthHeight != h) {
-            Replace(fx.depth,
-                    MakeTexture(mDevice, MTL::PixelFormatDepth32Float, w, h, MTL::TextureUsageShaderRead));
-            fx.depthWidth = w;
-            fx.depthHeight = h;
-        }
-        if (fx.depth != nullptr) {
-            MTL::BlitCommandEncoder* blit = commands->blitCommandEncoder();
-            blit->setLabel(ToNs("Effects Depth Copy"));
-            blit->copyFromTexture(fb.mDepthTexture, fx.depth);
-            blit->endEncoding();
-            hasDepth = true;
-        }
+        hasDepth = CopyDepth(mDevice, commands, fb.mDepthTexture, fx, w, h);
     }
 
     MTL::Texture* textures[POSTFX_TEX_COUNT];
@@ -269,13 +381,15 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
     textures[POSTFX_HUD_SNAPSHOT] = snapshotOf(s.hudSnapshotFb);
     textures[POSTFX_SKY_SNAPSHOT] = PostFxWantsSky(s) ? snapshotOf(s.skySnapshotFb) : nullptr;
     textures[POSTFX_DEPTH] = hasDepth ? fx.depth : nullptr;
+    textures[POSTFX_SHADOW_MAP] = s.shadow.ready ? fx.shadowMap : nullptr;
 
     const PostFxFrame frame = { w,
                                 h,
                                 effects,
                                 textures[POSTFX_HUD_SNAPSHOT] != nullptr,
                                 textures[POSTFX_SKY_SNAPSHOT] != nullptr,
-                                hasDepth };
+                                hasDepth,
+                                textures[POSTFX_SHADOW_MAP] != nullptr };
     RunPostFxPasses(s, frame, [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
         DrawPass(commands, fx, pass, textures[pass.target], textures, params);
     });
@@ -328,6 +442,127 @@ void GfxRenderingAPIMetal::DrawSky(int fbId, int drawingFbId, const PostFxSettin
     drawing.mCommandEncoder->endEncoding();
     DrawPass(drawing.mCommandBuffer, fx, pass, target.texture, textures, params);
     ResumeEncoder(drawingFbId);
+}
+
+bool GfxRenderingAPIMetal::DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& s) {
+    if (mPostFx == nullptr) {
+        mPostFx = new PostFxMetal();
+    }
+    PostFxMetal& fx = *mPostFx;
+    FramebufferMetal& fb = mFramebuffers[fbId];
+    const TextureDataMetal& picture = mTextures[fb.mTextureId];
+    const int w = (int)picture.width, h = (int)picture.height;
+    if (fx.failed || fx.shadowsFailed || picture.texture == nullptr || !fb.mHasDepthBuffer ||
+        fb.mDepthTexture == nullptr || fb.mMsaaLevel > 1 || w < 16 || h < 16 || fb.mCommandBuffer == nullptr ||
+        fb.mCommandEncoder == nullptr) {
+        return false;
+    }
+    auto giveUp = [&]() {
+        fx.shadowsFailed = true;
+        SPDLOG_ERROR("[effects] shadows disabled: setup failed");
+        return false;
+    };
+    if (!fx.initialized) {
+        fx.initialized = true;
+        if (!InitEffects(mDevice, fx)) {
+            fx.failed = true;
+            return giveUp();
+        }
+    }
+    if (!fx.shadowsReady) {
+        if (!InitShadows(mDevice, fx)) {
+            return giveUp();
+        }
+        fx.shadowsReady = true;
+    }
+
+    // Everything that casts a shadow: solid triangles first, then the cut-outs. The command buffer keeps the
+    // buffer until it has been drawn.
+    const size_t vertexSize = sizeof(ShadowCasters::Vertex);
+    const size_t solid = casters.solidVertices.size(), cutOut = casters.cutOutVertices.size();
+    if (solid + cutOut == 0) {
+        return false;
+    }
+    MTL::Buffer* vertices = mDevice->newBuffer((solid + cutOut) * vertexSize, MTL::ResourceStorageModeShared);
+    if (vertices == nullptr) {
+        return giveUp();
+    }
+    char* to = (char*)vertices->contents();
+    if (solid > 0) {
+        memcpy(to, casters.solidVertices.data(), solid * vertexSize);
+    }
+    if (cutOut > 0) {
+        memcpy(to + solid * vertexSize, casters.cutOutVertices.data(), cutOut * vertexSize);
+    }
+
+    // The shadow map, both sides of every triangle.
+    fb.mCommandEncoder->endEncoding();
+    MTL::RenderPassDescriptor* desc = MTL::RenderPassDescriptor::renderPassDescriptor();
+    desc->colorAttachments()->object(0)->setTexture(fx.shadowMap);
+    desc->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+    desc->colorAttachments()->object(0)->setClearColor(MTL::ClearColor::Make(1.0, 1.0, 1.0, 1.0));
+    desc->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+    desc->depthAttachment()->setTexture(fx.shadowDepth);
+    desc->depthAttachment()->setLoadAction(MTL::LoadActionClear);
+    desc->depthAttachment()->setClearDepth(1.0);
+    desc->depthAttachment()->setStoreAction(MTL::StoreActionDontCare);
+    MTL::RenderCommandEncoder* encoder = fb.mCommandBuffer->renderCommandEncoder(desc);
+    encoder->setLabel(ToNs("Shadow Map"));
+    encoder->setRenderPipelineState(fx.casterPipeline);
+    encoder->setDepthStencilState(fx.casterDepthState);
+    encoder->setCullMode(MTL::CullModeNone);
+    encoder->setVertexBuffer(vertices, 0, 0);
+    for (int map = 0; map < (s.lamp.strength > 0.0f ? 3 : 2); map++) {
+        const ShadowMapView view = GetShadowMapView(s.shadow, s.lamp, casters, map);
+        const double left = (double)(map * kShadowMapSize), size = (double)kShadowMapSize;
+        encoder->setViewport(MTL::Viewport{ left, 0.0, size, size, 0.0, 1.0 });
+        // Nothing drawn for one map may spill into the next.
+        encoder->setScissorRect(MTL::ScissorRect{ (NS::UInteger)(map * kShadowMapSize), 0,
+                                                  (NS::UInteger)kShadowMapSize, (NS::UInteger)kShadowMapSize });
+        CasterParams params = {};
+        memcpy(params.view, view.across, sizeof(view.across));
+        memcpy(params.view[3], view.depth, sizeof(view.depth));
+        params.zNear = view.zNear;
+        encoder->setVertexBytes(&params, sizeof(params), 1);
+        encoder->setFragmentBytes(&params, sizeof(params), 0);
+        // The shader names a texture and a sampler, so something has to be there for solid triangles too.
+        encoder->setFragmentTexture(fx.noTexture, 0);
+        encoder->setFragmentSamplerState(picture.sampler != nullptr ? picture.sampler : mTextures[0].sampler, 0);
+        if (view.solidCount > 0) {
+            encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)view.firstSolid,
+                                    (NS::UInteger)view.solidCount);
+        }
+        params.cutOut = 1.0f;
+        encoder->setFragmentBytes(&params, sizeof(params), 0);
+        for (size_t i = view.firstCutOut; i < casters.cutOuts.size(); i++) {
+            const ShadowCasters::CutOut& batch = casters.cutOuts[i];
+            const TextureDataMetal& texture = mTextures[batch.texture];
+            if (texture.texture == nullptr || texture.sampler == nullptr || batch.count <= 0) {
+                continue;
+            }
+            encoder->setFragmentTexture(texture.texture, 0);
+            encoder->setFragmentSamplerState(texture.sampler, 0);
+            encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)(solid + (size_t)batch.first),
+                                    (NS::UInteger)batch.count);
+        }
+    }
+    encoder->endEncoding();
+    vertices->release();
+
+    // Darken the picture so far.
+    const bool hasDepth = CopyDepth(mDevice, fb.mCommandBuffer, fb.mDepthTexture, fx, w, h);
+    if (hasDepth) {
+        const PostFxPass pass = { POSTFX_PASS_SHADOW, POSTFX_OUT, w, h,
+                                  { POSTFX_SHADOW_MAP, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, POSTFX_DEPTH } };
+        MTL::Texture* textures[POSTFX_TEX_COUNT] = {};
+        textures[POSTFX_SHADOW_MAP] = fx.shadowMap;
+        textures[POSTFX_DEPTH] = fx.depth;
+        float params[kPostFxParams][4] = {};
+        FillShadowParams(s, w, h, params);
+        DrawPass(fb.mCommandBuffer, fx, pass, picture.texture, textures, params);
+    }
+    ResumeEncoder(fbId);
+    return hasDepth || giveUp();
 }
 
 } // namespace Fast

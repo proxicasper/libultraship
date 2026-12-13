@@ -4,7 +4,7 @@
 // the part that GLSL, HLSL and Metal's language have in common; each backend puts a short prelude in
 // front that defines the differences:
 //   float2..4, lerp, frac, atan2, saturate   as in HLSL
-//   P                    the parameters (float4[26], listed in postfx_passes.h)
+//   P                    the parameters (float4[39], listed in postfx_passes.h)
 //   TEX(uTexN, uv)       texture N (0 to 3, 5 to 7) at uv, linear filtering, edges clamped
 //   DEPTH(uv)            the depth (texture 4) at uv as a float, no filtering
 //   PASS                 the pass to run (PostFxPassType)
@@ -351,6 +351,129 @@ float3 godlight(float2 uv, float2 fragCoord) {
     return saturate(colour * (light * P[24].z) + noise / 255.0);
 }
 
+// Where a pixel is in the world, from how far away it is.
+float3 worldAt(float2 uv) {
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return P[30].xyz + (P[13].xyz + ndc.x * P[14].xyz + ndc.y * P[15].xyz) * linearDepth(DEPTH(uv));
+}
+
+// One pixel of the shadow map, counted from its first. 1 when the light reaches as deep as `depth` there.
+float shadowTap(float2 cell, float depth) {
+    return step(depth, TEX(uTex0, (cell + 0.5) / float2(6144.0, 2048.0)).r);
+}
+
+// Where a world position is in the shadow map: pixel in the map, depth, and 1 for the coarse map (2 outside both).
+float4 shadowPlace(float3 pos) {
+    float4 p = float4(pos, 1.0);
+    float3 m = float3(dot(P[26], p), dot(P[27], p), dot(P[28], p));
+    float2 edge = abs(m.xy - 0.5);
+    if (max(edge.x, edge.y) < 0.49) {
+        return float4(m.xy * 2048.0, m.z, 0.0);
+    }
+    m.xy = m.xy * P[29].x + P[29].yz;
+    edge = abs(m.xy - 0.5);
+    return float4(m.xy * 2048.0, m.z, max(edge.x, edge.y) < 0.49 ? 1.0 : 2.0);
+}
+
+// How much of the light reaches a place in the shadow map (as from shadowPlace, or 2 for the lamp's map), with a soft
+// edge a few pixels wide.
+float lightReaching(float4 place) {
+    float2 cell = floor(place.xy - 0.5);
+    float2 f = place.xy - 0.5 - cell;
+    cell.x += place.w * 2048.0;
+    float sum = 0.0;
+    FX_LOOP for (int y = -1; y <= 2; y++) {
+        for (int x = -1; x <= 2; x++) {
+            float wx = x == -1 ? 1.0 - f.x : (x == 2 ? f.x : 1.0);
+            float wy = y == -1 ? 1.0 - f.y : (y == 2 ? f.y : 1.0);
+            sum += wx * wy * shadowTap(cell + float2(float(x), float(y)), place.z);
+        }
+    }
+    return sum / 9.0;
+}
+
+// The same as shadowTint, for the shadows a lamp casts.
+float3 lampTint(float3 pos, float3 n) {
+    float3 toLamp = P[37].xyz - pos;
+    float dist = length(toLamp);
+    float strength = saturate(1.0 - dist * dist / (P[37].w * P[37].w)) * P[38].w;
+    strength *= smoothstep(0.0, 0.2, dot(n, toLamp) / max(dist, 1.0));
+    FX_BRANCH if (strength <= 0.001) {
+        return float3(1.0, 1.0, 1.0);
+    }
+    float4 p = float4(pos + n * 1.5 + toLamp / max(dist, 1.0) * 1.5, 1.0);
+    float ahead = dot(P[36], p);
+    float2 uv = float2(dot(P[34], p), dot(P[35], p)) / max(ahead, 1.0);
+    float2 edge = abs(uv - 0.5);
+    if (ahead < 6.0 || max(edge.x, edge.y) > 0.49) {
+        return float3(1.0, 1.0, 1.0);
+    }
+    float shade = 1.0 - lightReaching(float4(uv * 2048.0, ahead / P[37].w, 2.0));
+    float3 other = P[33].rgb + P[32].rgb * 0.5;
+    return lerp(float3(1.0, 1.0, 1.0), other / max(other + P[38].rgb, float3(0.001, 0.001, 0.001)), shade * strength);
+}
+
+// What to multiply the picture with: 1 in the light; in a shadow, what is left without the main light.
+float3 shadowTint(float2 uv) {
+    float d = DEPTH(uv);
+    if (d >= 0.9999) {
+        return float3(1.0, 1.0, 1.0);
+    }
+    float3 pos = worldAt(uv);
+    // The way the surface faces, from its neighbours; the closer one on each side, so edges stay clean.
+    float2 px = P[0].xy;
+    float3 right = worldAt(uv + float2(px.x, 0.0)) - pos;
+    float3 left = pos - worldAt(uv - float2(px.x, 0.0));
+    float3 down = worldAt(uv + float2(0.0, px.y)) - pos;
+    float3 up = pos - worldAt(uv - float2(0.0, px.y));
+    float3 n = cross(dot(right, right) < dot(left, left) ? right : left, dot(down, down) < dot(up, up) ? down : up);
+    n = n / max(length(n), 1.0e-6);
+    float3 toEye = P[30].xyz - pos;
+    if (dot(n, toEye) < 0.0) {
+        n = -n;
+    }
+    float3 tint = lampTint(pos, n);
+    float facing = dot(n, P[31].xyz);
+    // The game already leaves what faces away from the light dark.
+    float lightHere = smoothstep(0.0, 0.25, facing);
+    FX_BRANCH if (lightHere <= 0.0 || P[30].w <= 0.0) {
+        return tint;
+    }
+    float coarse = shadowPlace(pos).w;
+    float texel = P[29].w * (coarse > 0.5 ? 1.0 / P[29].x : 1.0);
+    // Off the surface a little, more at a grazing angle, so it doesn't shade itself.
+    float3 from = pos + n * texel * (1.0 + 2.0 * (1.0 - saturate(facing))) + P[31].xyz * texel * 1.5;
+    float4 place = shadowPlace(from);
+    if (place.w > 1.5) {
+        return tint;
+    }
+    float shade = (1.0 - lightReaching(place)) * lightHere * P[30].w;
+    shade *= 1.0 - smoothstep(3500.0, 6000.0, length(toEye)); // fades before the map ends
+    float3 left0 = P[33].rgb / max(P[33].rgb + P[32].rgb * 0.8, float3(0.001, 0.001, 0.001));
+    return tint * lerp(float3(1.0, 1.0, 1.0), left0, shade);
+}
+
+// How much of the way to a pixel lies in the light, 0..1; further away counts for more air.
+float lightInAir(float2 uv, float2 fragCoord) {
+    float3 toPixel = worldAt(uv) - P[30].xyz;
+    float dist = max(length(toPixel), 1.0);
+    float3 dir = toPixel / dist;
+    float reach = min(dist, 3200.0);
+    float start = frac(52.9829189 * frac(dot(fragCoord, float2(0.06711056, 0.00583715))));
+    float sum = 0.0;
+    FX_LOOP for (int i = 0; i < 32; i++) {
+        float t = (float(i) + start) / 32.0;
+        float3 pos = P[30].xyz + dir * (reach * t);
+        float4 place = shadowPlace(pos);
+        float lit = 1.0;
+        if (place.w < 1.5) {
+            lit = shadowTap(float2(floor(place.x) + place.w * 2048.0, floor(place.y)), place.z);
+        }
+        sum += lit;
+    }
+    return sum / 32.0 * (1.0 - exp(-reach / 900.0));
+}
+
 // vUv runs from (0, 0) at the first row of the texture (the top of the screen); fragCoord is in pixels.
 float4 postFxMain(float2 vUv, float2 fragCoord) {
     if (PASS == 0) {
@@ -422,7 +545,16 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
         // 7: the modern sky
         return float4(saturate(drawSky(viewDirection(vUv))), 1.0);
     }
-    // 8: composite
+    if (PASS == 8) {
+        // 8: shadows of the main light, multiplied with the game's picture
+        return float4(shadowTint(vUv), 1.0);
+    }
+    if (PASS == 9) {
+        // 9: light in the air
+        float air = lightInAir(vUv, fragCoord);
+        return float4(air, air, air, 1.0);
+    }
+    // 10: composite
     float3 src = TEX(uTex0, vUv).rgb;
     float hud = 0.0;
     if (P[6].z > 0.5) {
@@ -448,6 +580,16 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
             float3 tint = lerp(float3(0.36, 0.58, 1.00), float3(0.10, 0.12, 0.30), saturate(P[3].w));
             c = lerp(c, lerp(c * float3(0.80, 0.92, 1.22), tint, 0.5), amount);
         }
+    }
+    if (P[31].w > 0.0) {
+        // Air lit by the sun or moon, brightest toward it.
+        float toward = dot(viewDirection(vUv), P[31].xyz);
+        float air = TEX(uTex6, vUv).r * (0.08 + 0.72 * pow(saturate(0.5 + 0.5 * toward), 5.0));
+        // The open sky is bright enough already.
+        air *= DEPTH(vUv) < 0.9999 ? 1.0 : 0.4;
+        float3 tint = P[32].rgb / max(max(P[32].r, P[32].g), max(P[32].b, 0.001));
+        float level = saturate(dot(P[32].rgb, float3(0.299, 0.587, 0.114)) * 1.2);
+        c = 1.0 - (1.0 - saturate(c)) * (1.0 - saturate(tint * (air * level * P[31].w)) * keep);
     }
     if (P[24].z > 0.0) {
         c = 1.0 - (1.0 - saturate(c)) * (1.0 - godlight(vUv, fragCoord) * keep);

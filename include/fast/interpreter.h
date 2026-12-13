@@ -15,6 +15,7 @@
 #include "fast/lus_gbi.h"
 #include "fast/types.h"
 #include "fast/ucodehandlers.h"
+#include "fast/SunShadows.h"
 #include "backends/gfx_rendering_api.h"
 #include "fast/debug/GfxDebugger.h"
 
@@ -270,6 +271,7 @@ struct LoadedVertex {
     float worldPos[3]; // world space, for node materials only
     float worldNormal[3];
     float worldView[3]; // towards the eye
+    float casterPos[3]; // world space, while shadow casters are collected
     uint8_t clip_rej;
 };
 
@@ -449,7 +451,7 @@ class Interpreter {
     void SetFrameBuffer(int fb, float noiseScale);
     void CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, bool* hasCopiedPtr);
     // Records this frame's camera for the effects' sky (see PostFxSettings::haveCamera).
-    void CaptureSkyCamera();
+    void CaptureSkyCamera(const float viewProjection[4][4]);
     void ResetFrameBuffer();
     void AdjustPixelDepthCoordinates(float& x, float& y);
     void GetPixelDepthPrepare(float x, float y);
@@ -472,6 +474,15 @@ class Interpreter {
     void Flush();
     ShaderProgram* LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1);
     void BuildShadersAhead();
+    // Artist Hub shadows (SunShadows.h).
+    void CollectShadowCasters(bool collect, bool objectsOnly);
+    void DrawShadows();
+
+    enum class Caster { None, Solid, CutOut };
+    Caster CasterKind() const;
+    ShadowCasters mCasters;
+    bool mCollectCasters = false;
+    bool mCasterObjectsOnly = false;
     ColorCombiner* LookupOrCreateColorCombiner(const ColorCombinerKey& key);
     void ShaderCacheClear();
     // Something else bound textures behind the interpreter's back (a GUI texture upload):
