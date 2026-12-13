@@ -30,6 +30,8 @@ struct TextStyle {
 struct DialogueChar {
     unsigned int code = 0;               // in the chosen font (Unicode, or the picture font's own code)
     bool icon = false;                   // a button icon: drawn from DialogueSettings::iconFont
+    ImTextureID picture = {};            // an icon's own picture, drawn instead of the icon font's
+    ImVec2 pictureSize = ImVec2(0.0f, 0.0f); // in game pixels
     ImVec2 pos = ImVec2(0.0f, 0.0f);    // top-left of the game's letter cell
     ImVec4 colour = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
     float cell = 12.0f;                  // the game's letter cell size

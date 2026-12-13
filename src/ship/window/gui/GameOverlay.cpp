@@ -239,7 +239,9 @@ void GameOverlay::DrawDialogue() {
             for (size_t i = from; i < to; i++) {
                 const DialogueChar& c = mDialogue[i];
                 x += (c.pos.x - expected) * k * set.size; // the game's own gap (spaces, shifts), sized with the text
-                if (c.icon && hasIcons) {
+                if (c.pictureSize.x > 0.0f) {
+                    x += std::max(c.advance, c.pictureSize.x) * k;
+                } else if (c.icon && hasIcons) {
                     x += c.advance * k;
                 } else {
                     char utf8[5] = {};
@@ -277,7 +279,15 @@ void GameOverlay::DrawDialogue() {
             const bool isDefault = c.colour.x >= 0.99f && c.colour.y >= 0.99f && c.colour.z >= 0.99f;
             TextStyle charStyle = style;
             charStyle.color = isDefault ? style.color : ImVec4(c.colour.x, c.colour.y, c.colour.z, style.color.w);
-            if (c.icon && hasIcons) {
+            if (c.pictureSize.x > 0.0f) {
+                const float room = std::max(c.advance, c.pictureSize.x) * k;
+                const ImVec2 half(c.pictureSize.x * k * 0.5f, c.pictureSize.y * k * 0.5f);
+                const ImVec2 mid(at.x + room * 0.5f, at.y + size * 0.5f);
+                drawList->AddImage(c.picture, ImVec2(mid.x - half.x, mid.y - half.y),
+                                   ImVec2(mid.x + half.x, mid.y + half.y), ImVec2(0, 0), ImVec2(1, 1),
+                                   ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, c.colour.w)));
+                x += room;
+            } else if (c.icon && hasIcons) {
                 // Button icons: the game's own pictures, in the button's colour, at the game's size.
                 TextStyle iconStyle = charStyle;
                 iconStyle.color = ImVec4(c.colour.x, c.colour.y, c.colour.z, 1.0f);
