@@ -25,6 +25,7 @@ const Ids sKnown[] = {
 
 std::set<Ids> sSeen;
 std::vector<Ids> sWaiting; // the last one is built first
+size_t sTotal = 0;
 bool sRead = false;
 
 std::string FilePath() {
@@ -74,6 +75,7 @@ void Read() {
         std::ofstream(FilePath(), std::ios::trunc) << HEADER << "\n";
     }
     sWaiting.assign(list.rbegin(), list.rend());
+    sTotal = sWaiting.size();
 }
 
 } // namespace
@@ -101,6 +103,17 @@ bool ShaderMemory::Next(Ids& ids) {
     ids = sWaiting.back();
     sWaiting.pop_back();
     return true;
+}
+
+size_t ShaderMemory::Left() {
+    if (!sRead) {
+        Read();
+    }
+    return sWaiting.size();
+}
+
+size_t ShaderMemory::Total() {
+    return sTotal;
 }
 
 } // namespace Fast

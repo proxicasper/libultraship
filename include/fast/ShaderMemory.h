@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -16,6 +17,10 @@ void Remember(uint64_t id0, uint64_t id1);
 
 // The next shader to build ahead of time, or false when there are none left.
 bool Next(std::pair<uint64_t, uint64_t>& ids);
+
+// How many are left to build ahead of time, and how many there were, for a loading bar.
+size_t Left();
+size_t Total();
 
 } // namespace ShaderMemory
 } // namespace Fast
