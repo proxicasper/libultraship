@@ -217,6 +217,28 @@ float3 celUnit(float3 v) {
     return v / max(length(v), 0.0001);
 }
 
+// A crisp edge would show a normal map's texels as steps, so blend 4x4 of them (a cubic B-spline) with four
+// linear samples: at xy, zy, xw and zw of celTaps, the second of each pair by celTapWeight.
+float2 celTapWeight(float2 uv, float2 size) {
+    float2 f = frac(uv * size - 0.5);
+    return (1.0 + 3.0 * f + 3.0 * f * f - 3.0 * f * f * f + f * f * f) / 6.0;
+}
+
+float4 celTaps(float2 uv, float2 size) {
+    float2 i = floor(uv * size - 0.5);
+    float2 f = uv * size - 0.5 - i;
+    float2 high = celTapWeight(uv, size);
+    float2 second = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    float2 fourth = f * f * f / 6.0;
+    return float4(i - 0.5 + second / (1.0 - high), i + 1.5 + fourth / high) / float4(size, size);
+}
+
+// 1 up close, falling to 0 where a map's texels get too small to see and would only flicker.
+float celDetail(float2 uvWidth, float2 size) {
+    float2 texels = uvWidth * size;
+    return saturate(1.5 - 0.5 * max(texels.x, texels.y));
+}
+
 // base: light without lights a and b. n, view, la, lb: tangent space. ca, cb: the lights' colours.
 // p: edge, softness, shadow, rim.
 Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 ca, float3 cb, float strokes,
@@ -384,7 +406,20 @@ fragment FragOut fragmentShader(
     @if(o_normals)
         // Relight the vertex colour before the combiner uses it.
         @if(o_textures[0])
-            float3 bumpN = normalize(uTexNormal0.sample(uTexNormal0Smplr, vTexCoordAdj0).xyz * 2.0 - 1.0);
+            float3 bumpN = uTexNormal0.sample(uTexNormal0Smplr, vTexCoordAdj0).xyz * 2.0 - 1.0;
+            float2 bumpSize = float2(float(uTexNormal0.get_width()), float(uTexNormal0.get_height()));
+            float bumpDetail = celDetail(fwidth(in.texCoord0), bumpSize);
+            if (in.view.w > 0.0) {
+                float4 tap = celTaps(vTexCoordAdj0, bumpSize);
+                float2 tapWeight = celTapWeight(vTexCoordAdj0, bumpSize);
+                bumpN = mix(mix(uTexNormal0.sample(uTexNormal0Smplr, tap.xy, level(0.0)).xyz,
+                                uTexNormal0.sample(uTexNormal0Smplr, tap.zy, level(0.0)).xyz, tapWeight.x),
+                            mix(uTexNormal0.sample(uTexNormal0Smplr, tap.xw, level(0.0)).xyz,
+                                uTexNormal0.sample(uTexNormal0Smplr, tap.zw, level(0.0)).xyz, tapWeight.x),
+                            tapWeight.y) * 2.0 - 1.0;
+                bumpN.xy *= bumpDetail;
+            }
+            bumpN = normalize(bumpN);
             float strokes = celStrokes(in.texCoord0, length(fwidth(in.texCoord0)));
             float4 materialMap = uTexMaterial0.sample(uTexMaterial0Smplr, vTexCoordAdj0);
         @else

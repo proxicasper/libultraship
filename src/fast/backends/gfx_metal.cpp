@@ -396,9 +396,10 @@ void GfxRenderingAPIMetal::SetSamplerParameters(int tile, bool linear_filter, ui
     }
 
     MTL::SamplerDescriptor* sampler_descriptor = MTL::SamplerDescriptor::alloc()->init();
-    MTL::SamplerMinMagFilter filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR
-                                          ? MTL::SamplerMinMagFilterLinear
-                                          : MTL::SamplerMinMagFilterNearest;
+    // Normal and material maps are always smooth: three-point filtering is done in the shader, for colours only.
+    const bool smooth = mCurrentFilterMode == FILTER_LINEAR || tile >= SHADER_NORMAL_TEXTURE;
+    MTL::SamplerMinMagFilter filter =
+        linear_filter && smooth ? MTL::SamplerMinMagFilterLinear : MTL::SamplerMinMagFilterNearest;
     sampler_descriptor->setMinFilter(filter);
     sampler_descriptor->setMagFilter(filter);
     sampler_descriptor->setSAddressMode(gfx_cm_to_metal(cms));

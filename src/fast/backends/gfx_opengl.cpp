@@ -642,7 +642,9 @@ void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint
         mLastActiveTexture = tile;
         glActiveTexture(GL_TEXTURE0 + tile);
     }
-    const GLint filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
+    // Normal and material maps are always smooth: three-point filtering is done in the shader, for colours only.
+    const bool smooth = mCurrentFilterMode == FILTER_LINEAR || tile >= SHADER_NORMAL_TEXTURE;
+    const GLint filter = linear_filter && smooth ? GL_LINEAR : GL_NEAREST;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     textures[mCurrentTextureIds[tile]].filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;

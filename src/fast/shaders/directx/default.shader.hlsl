@@ -260,6 +260,28 @@ float3 celUnit(float3 v) {
     return v / max(length(v), 0.0001);
 }
 
+// A crisp edge would show a normal map's texels as steps, so blend 4x4 of them (a cubic B-spline) with four
+// linear samples: at xy, zy, xw and zw of celTaps, the second of each pair by celTapWeight.
+float2 celTapWeight(float2 uv, float2 size) {
+    float2 f = frac(uv * size - 0.5);
+    return (1.0 + 3.0 * f + 3.0 * f * f - 3.0 * f * f * f + f * f * f) / 6.0;
+}
+
+float4 celTaps(float2 uv, float2 size) {
+    float2 i = floor(uv * size - 0.5);
+    float2 f = uv * size - 0.5 - i;
+    float2 high = celTapWeight(uv, size);
+    float2 second = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    float2 fourth = f * f * f / 6.0;
+    return float4(i - 0.5 + second / (1.0 - high), i + 1.5 + fourth / high) / float4(size, size);
+}
+
+// 1 up close, falling to 0 where a map's texels get too small to see and would only flicker.
+float celDetail(float2 uvWidth, float2 size) {
+    float2 texels = uvWidth * size;
+    return saturate(1.5 - 0.5 * max(texels.x, texels.y));
+}
+
 // base: light without lights a and b. n, view, la, lb: tangent space. ca, cb: the lights' colours.
 // p: edge, softness, shadow, rim.
 Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 ca, float3 cb, float strokes,
@@ -425,6 +447,19 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         // Relight the vertex colour before the combiner uses it.
         @if(o_textures[0])
             float3 bumpN = g_textureNormal0.Sample(g_samplerNormal0, tc0).rgb * 2.0 - 1.0;
+            float2 bumpSize;
+            g_textureNormal0.GetDimensions(bumpSize.x, bumpSize.y);
+            float bumpDetail = celDetail(fwidth(input.uv0), bumpSize);
+            if (input.view.w > 0.0) {
+                float4 tap = celTaps(tc0, bumpSize);
+                float2 tapWeight = celTapWeight(tc0, bumpSize);
+                bumpN = lerp(lerp(g_textureNormal0.SampleLevel(g_samplerNormal0, tap.xy, 0.0).rgb,
+                                  g_textureNormal0.SampleLevel(g_samplerNormal0, tap.zy, 0.0).rgb, tapWeight.x),
+                             lerp(g_textureNormal0.SampleLevel(g_samplerNormal0, tap.xw, 0.0).rgb,
+                                  g_textureNormal0.SampleLevel(g_samplerNormal0, tap.zw, 0.0).rgb, tapWeight.x),
+                             tapWeight.y) * 2.0 - 1.0;
+                bumpN.xy *= bumpDetail;
+            }
             bumpN.xy *= kNormalStrength;
             bumpN = normalize(bumpN);
             float strokes = celStrokes(input.uv0, length(fwidth(input.uv0)));
