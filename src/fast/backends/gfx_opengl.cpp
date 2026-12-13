@@ -26,6 +26,7 @@
 #include "ship/resource/factory/ShaderFactory.h"
 #include "fast/interpreter.h"
 #include "fast/Shading.h"
+#include "fast/NodeMaterials.h"
 #include "ship/config/ConsoleVariable.h"
 
 namespace Fast {
@@ -243,6 +244,7 @@ std::optional<std::string> opengl_include_fs(const std::string& path) {
 }
 
 std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
+    const NodeMaterial* node = CCFeaturesUseNodes(cc_features) ? GetNodeMaterial(cc_features.node_material) : nullptr;
     prism::Processor processor;
     prism::ContextItems mContext = {
         { "VERTEX_SHADER", false },
@@ -256,6 +258,10 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
         { "o_invisible", cc_features.opt_invisible },
         { "o_grayscale", cc_features.opt_grayscale },
         { "o_normals", CCFeaturesUseNormals(cc_features) },
+        { "o_nodes", node != nullptr },
+        { "o_node_images", node != nullptr ? (int)node->images.size() : 0 },
+        { "o_node_soft", node != nullptr && node->code.find("nodeTextureSoft") != std::string::npos },
+        { "node_code", node != nullptr ? node->code : std::string() },
         { "o_prim_depth", cc_features.opt_prim_depth },
         { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },
@@ -356,6 +362,7 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
                                      { "o_fog", cc_features.opt_fog },
                                      { "o_grayscale", cc_features.opt_grayscale },
                                      { "o_normals", CCFeaturesUseNormals(cc_features) },
+                                     { "o_nodes", CCFeaturesUseNodes(cc_features) },
                                      { "o_alpha", cc_features.opt_alpha },
                                      { "o_inputs", cc_features.numInputs },
                                      { "update_floats", (InvokeFunc)UpdateFloats },
@@ -411,6 +418,26 @@ void GfxRenderingAPIOGL::ClearShaderCache() {
     mShaderProgramPool.clear();
 }
 
+// A mod's program that doesn't compile: clean up and draw the material without it.
+ShaderProgram* GfxRenderingAPIOGL::WithoutNodeMaterial(uint64_t shader_id0, uint64_t shader_id1, int node,
+                                                       const char* reason, std::initializer_list<GLuint> shaders,
+                                                       GLuint program) {
+    DisableNodeMaterial(node, reason);
+    if (program != 0) {
+        glDeleteProgram(program);
+    }
+    for (GLuint shader : shaders) {
+        glDeleteShader(shader);
+    }
+    const uint64_t plain = WithNodeMaterial(shader_id1, 0);
+    ShaderProgram* prg = LookupShader(shader_id0, plain);
+    if (prg == nullptr) {
+        return CreateAndLoadNewShader(shader_id0, plain);
+    }
+    LoadShader(prg);
+    return prg;
+}
+
 ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, uint64_t shader_id1) {
     CCFeatures cc_features;
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
@@ -438,6 +465,11 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     glShaderSource(fragment_shader, 1, &sources[1], &lengths[1]);
     glCompileShader(fragment_shader);
     glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &success);
+    if (!success && CCFeaturesUseNodes(cc_features)) {
+        char log[1024] = "";
+        glGetShaderInfoLog(fragment_shader, sizeof(log), nullptr, log);
+        return WithoutNodeMaterial(shader_id0, shader_id1, cc_features.node_material, log, { vertex_shader, fragment_shader }, 0);
+    }
     if (!success) {
         GLint max_length = 0;
         glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &max_length);
@@ -452,6 +484,14 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     glAttachShader(shader_program, vertex_shader);
     glAttachShader(shader_program, fragment_shader);
     glLinkProgram(shader_program);
+    if (CCFeaturesUseNodes(cc_features)) {
+        glGetProgramiv(shader_program, GL_LINK_STATUS, &success);
+        if (!success) {
+            char log[1024] = "";
+            glGetProgramInfoLog(shader_program, sizeof(log), nullptr, log);
+            return WithoutNodeMaterial(shader_id0, shader_id1, cc_features.node_material, log, { vertex_shader, fragment_shader }, shader_program);
+        }
+    }
 
     size_t cnt = 0;
 
@@ -509,6 +549,17 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
             ++cnt;
         }
     }
+    if (CCFeaturesUseNodes(cc_features)) {
+        for (const char* nm : { "aNodeN", "aNodeT", "aNodeP" }) {
+            prg->attribLocations[cnt] = glGetAttribLocation(shader_program, nm);
+            prg->attribSizes[cnt] = cnt > 0 && nm[5] == 'N' ? 4 : 3;
+            ++cnt;
+        }
+        prg->nodeMaterial = cc_features.node_material;
+        for (size_t i = 0; i < GetNodeMaterial(prg->nodeMaterial)->images.size(); i++) {
+            prg->usedTextures[SHADER_FIRST_NODE_TEXTURE + i] = true;
+        }
+    }
 
     prg->openglProgramId = shader_program;
     prg->numInputs = cc_features.numInputs;
@@ -562,6 +613,12 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
         GLint sampler_location = glGetUniformLocation(shader_program, "uTexNormal0");
         glUniform1i(sampler_location, SHADER_NORMAL_TEXTURE);
         glUniform1i(glGetUniformLocation(shader_program, "uTexMaterial0"), SHADER_MATERIAL_TEXTURE);
+        for (int i = SHADER_FIRST_NODE_TEXTURE; i < SHADER_MAX_TEXTURES; i++) {
+            if (prg->usedTextures[i]) {
+                const std::string name = "uNodeImage" + std::to_string(i - SHADER_FIRST_NODE_TEXTURE);
+                glUniform1i(glGetUniformLocation(shader_program, name.c_str()), i);
+            }
+        }
         GLint strength_location = glGetUniformLocation(shader_program, "uNormalStrength");
         if (strength_location >= 0) {
             glUniform1f(strength_location, 1.0f);
@@ -578,6 +635,10 @@ struct ShaderProgram* GfxRenderingAPIOGL::LookupShader(uint64_t shader_id0, uint
 
 bool GfxRenderingAPIOGL::ShaderUsesNormals(ShaderProgram* prg) {
     return prg->usesNormals;
+}
+
+int GfxRenderingAPIOGL::ShaderNodeMaterial(ShaderProgram* prg) {
+    return prg->nodeMaterial;
 }
 
 void GfxRenderingAPIOGL::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) {

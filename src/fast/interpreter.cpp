@@ -34,6 +34,7 @@
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/PostFx.h"
 #include "fast/Shading.h"
+#include "fast/NodeMaterials.h"
 #include <chrono>
 
 #include "ship/window/gui/Gui.h"
@@ -120,7 +121,7 @@ constexpr size_t MAX_TRI_BUFFER = 256;
 Interpreter::Interpreter() {
     mRsp = new RSP();
     mRdp = new RDP();
-    mBufVbo = new float[MAX_TRI_BUFFER * (64 * 3)];
+    mBufVbo = new float[MAX_TRI_BUFFER * (80 * 3)];
 }
 
 Interpreter::~Interpreter() {
@@ -150,6 +151,7 @@ void Interpreter::Flush() {
 ShaderProgram* Interpreter::LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1) {
     ShaderProgram* prg = mRapi->LookupShader(id0, id1);
     if (prg == nullptr) {
+        Flush(); // with the program its triangles were written for
         mRapi->UnloadShader(mRenderingState.mShaderProgram);
         prg = mRapi->CreateAndLoadNewShader(id0, id1);
         mRenderingState.mShaderProgram = prg;
@@ -1466,12 +1468,21 @@ void Interpreter::ImportTextureMap(int slot, const char* suffix, const uint8_t* 
                                    uint32_t cmt, bool enabled) {
     const uint32_t tmemIndex = mRdp->texture_tile[tile].tmem_index;
     const RawTexMetadata& metadata = mRdp->loaded_texture[tmemIndex].raw_tex_metadata;
+    if (enabled && metadata.resource != nullptr) {
+        const std::string path = std::string(GetBaseTexturePath(metadata.resource->GetInitData()->Path)) + suffix;
+        ImportMapResource(slot, &path, flat, cms, cmt);
+    } else {
+        ImportMapResource(slot, nullptr, flat, cms, cmt);
+    }
+}
+
+// Binds an RGBA32 texture resource, or the single pixel `flat` when there's none.
+void Interpreter::ImportMapResource(int slot, const std::string* path, const uint8_t* flat, uint32_t cms,
+                                    uint32_t cmt) {
     std::shared_ptr<Fast::Texture> map;
 
-    if (enabled && metadata.resource != nullptr) {
-        std::string mapPath(GetBaseTexturePath(metadata.resource->GetInitData()->Path));
-        mapPath += suffix;
-
+    if (path != nullptr) {
+        const std::string& mapPath = *path;
         auto cachedResource = mTextureMapResources.find(mapPath);
         if (cachedResource != mTextureMapResources.end()) {
             map = cachedResource->second;
@@ -1482,7 +1493,7 @@ void Interpreter::ImportTextureMap(int slot, const char* suffix, const uint8_t* 
                 SPDLOG_ERROR("Texture map resource {} is not a texture", mapPath);
             }
             // Most textures have no map: remember that too, so the archives aren't searched for every triangle.
-            mTextureMapResources.emplace(std::move(mapPath), map);
+            mTextureMapResources.emplace(mapPath, map);
         }
     }
 
@@ -1727,6 +1738,43 @@ static void ViewFrom(const double eye[4], const float mp[4][4], const float pos[
     }
 }
 
+// Row vectors: in * out is 1. False when the matrix has no inverse.
+static bool InvertMatrix(const float in[4][4], double out[4][4]) {
+    double m[4][8] = {};
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            m[r][c] = in[r][c];
+        }
+        m[r][4 + r] = 1.0;
+    }
+    for (int c = 0; c < 4; c++) {
+        int best = c;
+        for (int r = c + 1; r < 4; r++) {
+            if (fabs(m[r][c]) > fabs(m[best][c])) {
+                best = r;
+            }
+        }
+        if (fabs(m[best][c]) < 1e-12) {
+            return false;
+        }
+        std::swap(m[c], m[best]);
+        const double scale = m[c][c];
+        for (double& value : m[c]) {
+            value /= scale;
+        }
+        for (int r = 0; r < 4; r++) {
+            const double factor = m[r][c];
+            for (int k = 0; k < 8 && r != c; k++) {
+                m[r][k] -= factor * m[c][k];
+            }
+        }
+    }
+    for (int r = 0; r < 4; r++) {
+        memcpy(out[r], &m[r][4], sizeof(out[r]));
+    }
+    return true;
+}
+
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
     // Blended vertices in this load: the registered array holding it, and this load's first index.
     const std::vector<VertexBlend>* blends = nullptr;
@@ -1760,6 +1808,13 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
     const bool lit = (mRsp->geometry_mode & G_LIGHTING) != 0;
     const bool cel = lit && shading.cel && (shading.celScenery || (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0);
     const bool needsView = lit && (cel || shading.materials);
+    const bool needsWorld = shading.materials && HasNodeMaterials();
+    double clipToWorld[4][4];
+    const bool hasWorld = needsWorld && InvertMatrix(mRsp->P_matrix, clipToWorld);
+    double worldEye[4];
+    if (hasWorld) {
+        EyeInModelSpace(mRsp->P_matrix, worldEye);
+    }
     double eye[4];
     if (needsView) {
         EyeInModelSpace(mRsp->MP_matrix, eye);
@@ -1797,6 +1852,9 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         memset(d->lcol, 0, sizeof(d->lcol));
         memset(d->view, 0, sizeof(d->view));
         d->cel = cel;
+        memset(d->worldPos, 0, sizeof(d->worldPos));
+        memset(d->worldNormal, 0, sizeof(d->worldNormal));
+        memset(d->worldView, 0, sizeof(d->worldView));
 
         if (v == nullptr) {
             return;
@@ -1868,6 +1926,26 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             world_pos[0] = v->ob[0] * mtx[0][0] + v->ob[1] * mtx[1][0] + v->ob[2] * mtx[2][0] + mtx[3][0];
             world_pos[1] = v->ob[0] * mtx[0][1] + v->ob[1] * mtx[1][1] + v->ob[2] * mtx[2][1] + mtx[3][1];
             world_pos[2] = v->ob[0] * mtx[0][2] + v->ob[1] * mtx[1][2] + v->ob[2] * mtx[2][2] + mtx[3][2];
+        }
+
+        if (hasWorld) {
+            const double clip[4] = { x, y, z, w };
+            double world[4] = {};
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    world[c] += clip[r] * clipToWorld[r][c];
+                }
+            }
+            for (int c = 0; c < 3 && fabs(world[3]) > 1e-9; c++) {
+                d->worldPos[c] = (float)(world[c] / world[3]);
+            }
+            ViewFrom(worldEye, mRsp->P_matrix, d->worldPos, d->worldView);
+            if (lit) {
+                const auto& mtx = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
+                for (int c = 0; c < 3; c++) {
+                    d->worldNormal[c] = vn->n[0] * mtx[0][c] + vn->n[1] * mtx[1][c] + vn->n[2] * mtx[2][c];
+                }
+            }
         }
 
         x = AdjXForAspectRatio(x);
@@ -2151,6 +2229,82 @@ static bool ComputeTangentSpaceLights(LoadedVertex* const v[3], float out[3][12]
         view[i][2] = V[0] * N[0] + V[1] * N[1] + V[2] * N[2];
     }
     return cel;
+}
+
+// What a node material needs at each vertex, in world space with Blender's axes and scale: the normal (then which
+// side of it the V direction is on), the U direction and the position.
+static void ComputeNodeFrame(LoadedVertex* const v[3], float out[3][10]) {
+    float e1[3], e2[3];
+    for (int k = 0; k < 3; k++) {
+        e1[k] = v[1]->worldPos[k] - v[0]->worldPos[k];
+        e2[k] = v[2]->worldPos[k] - v[0]->worldPos[k];
+    }
+    const float face[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                            e1[0] * e2[1] - e1[1] * e2[0] };
+    const float du1 = v[1]->u - v[0]->u, dv1 = v[1]->v - v[0]->v;
+    const float du2 = v[2]->u - v[0]->u, dv2 = v[2]->v - v[0]->v;
+    const float det = du1 * dv2 - du2 * dv1;
+    const float sign = det < 0.0f ? -1.0f : 1.0f;
+    float T[3], B[3];
+    for (int k = 0; k < 3; k++) {
+        T[k] = fabsf(det) > 1e-3f ? (e1[k] * dv2 - e2[k] * dv1) * sign : e1[k];
+        B[k] = fabsf(det) > 1e-3f ? (e2[k] * du1 - e1[k] * du2) * sign : e2[k];
+    }
+    const auto put = [](float* to, const float* from) { // to Blender's axes
+        to[0] = from[0];
+        to[1] = -from[2];
+        to[2] = from[1];
+    };
+    const auto unit = [](float* a) {
+        const float length = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        for (int k = 0; k < 3 && length > 0.0f; k++) {
+            a[k] /= length;
+        }
+        return length > 0.0f;
+    };
+    unit(T);
+    for (int i = 0; i < 3; i++) {
+        float N[3] = { v[i]->worldNormal[0], v[i]->worldNormal[1], v[i]->worldNormal[2] };
+        if (!unit(N)) { // not lit: the vertex holds a colour, so use the triangle's own direction
+            memcpy(N, face, sizeof(N));
+            unit(N);
+        }
+        const float cross[3] = { N[1] * T[2] - N[2] * T[1], N[2] * T[0] - N[0] * T[2], N[0] * T[1] - N[1] * T[0] };
+        put(&out[i][0], N);
+        out[i][3] = cross[0] * B[0] + cross[1] * B[1] + cross[2] * B[2] < 0.0f ? -1.0f : 1.0f;
+        put(&out[i][4], T);
+        put(&out[i][7], v[i]->worldPos);
+        for (int k = 7; k < 10; k++) {
+            out[i][k] *= 0.01f;
+        }
+    }
+}
+
+// Surfaces without live lighting have no view direction of their own, but nodes such as Fresnel need one.
+static void FillNodeView(LoadedVertex* const v[3], const float frame[3][10], float view[3][3]) {
+    for (int i = 0; i < 3; i++) {
+        if (view[i][0] != 0.0f || view[i][1] != 0.0f || view[i][2] != 0.0f) {
+            continue;
+        }
+        const float* N = &frame[i][0];
+        const float eye[3] = { v[i]->worldView[0], -v[i]->worldView[2], v[i]->worldView[1] }; // Blender's axes
+        float T[3], length = 0.0f;
+        const float along = frame[i][4] * N[0] + frame[i][5] * N[1] + frame[i][6] * N[2];
+        for (int k = 0; k < 3; k++) {
+            T[k] = frame[i][4 + k] - N[k] * along;
+            length += T[k] * T[k];
+        }
+        length = sqrtf(length);
+        for (int k = 0; k < 3 && length > 0.0f; k++) {
+            T[k] /= length;
+        }
+        const float B[3] = { N[1] * T[2] - N[2] * T[1], N[2] * T[0] - N[0] * T[2], N[0] * T[1] - N[1] * T[0] };
+        for (int k = 0; k < 3; k++) {
+            view[i][0] += eye[k] * T[k];
+            view[i][1] += eye[k] * B[k] * frame[i][3];
+            view[i][2] += eye[k] * N[k];
+        }
+    }
 }
 
 void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
@@ -2449,6 +2603,17 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         comb->prg[tm] = prg =
             LookupOrCreateShaderProgram(comb->shader_id0, comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S));
     }
+    if (!is_rect && comb->usedTextures[0] && mShaderStack.empty() && GetShadingSettings().materials &&
+        HasNodeMaterials()) {
+        const auto& loaded = mRdp->loaded_texture[mRdp->texture_tile[effective_tile[0]].tmem_index];
+        const auto& texture = loaded.raw_tex_metadata.resource;
+        const int node =
+            texture == nullptr ? 0 : FindNodeMaterial(std::string(GetBaseTexturePath(texture->GetInitData()->Path)));
+        if (node != 0) {
+            prg = LookupOrCreateShaderProgram(
+                comb->shader_id0, WithNodeMaterial(comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S), node));
+        }
+    }
     if (prg != mRenderingState.mShaderProgram) {
         Flush();
         mRapi->UnloadShader(mRenderingState.mShaderProgram);
@@ -2475,6 +2640,16 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         ImportTextureMap(SHADER_MATERIAL_TEXTURE, "_orm", flatMaterial, normalTile, tile.cms, tile.cmt,
                          GetShadingSettings().materials);
     }
+    const NodeMaterial* nodes = write_normals ? GetNodeMaterial(mRapi->ShaderNodeMaterial(prg)) : nullptr;
+    float node_frame[3][10] = {};
+    if (nodes != nullptr) {
+        static const uint8_t missing[] = { 255, 0, 255, 255 }; // an image the mod forgot
+        for (size_t i = 0; i < nodes->images.size(); i++) {
+            ImportMapResource(SHADER_FIRST_NODE_TEXTURE + (int)i, &nodes->images[i].path, missing,
+                              nodes->images[i].wrap, nodes->images[i].wrap);
+        }
+        ComputeNodeFrame(v_arr, node_frame);
+    }
 
     struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
 
@@ -2491,6 +2666,9 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         }
         if (shade_input != 0) {
             cel_shaded = ComputeTangentSpaceLights(v_arr, ts_lights, ts_view);
+        }
+        if (nodes != nullptr) {
+            FillNodeView(v_arr, node_frame, ts_view);
         }
     }
 
@@ -2679,6 +2857,11 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             mBufVbo[mBufVboLen++] = (float)(cel_shaded ? shade_input : -shade_input);
             for (int k = 0; k < 12; k++) {
                 mBufVbo[mBufVboLen++] = ts_lights[i][k];
+            }
+        }
+        if (nodes != nullptr) {
+            for (float value : node_frame[i]) {
+                mBufVbo[mBufVboLen++] = value;
             }
         }
 
@@ -5986,6 +6169,8 @@ void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeat
         }
     }
 
+    cc_features->node_material =
+        Fast::ShaderIdUnmask(shader_id1) == -1 ? (uint16_t)(~shader_id1 >> NODE_MATERIAL_SHIFT) : 0;
     cc_features->opt_alpha = (shader_id1 & SHADER_OPT(ALPHA)) != 0;
     cc_features->opt_fog = (shader_id1 & SHADER_OPT(FOG)) != 0;
     cc_features->opt_texture_edge = (shader_id1 & SHADER_OPT(TEXTURE_EDGE)) != 0;

@@ -40,6 +40,7 @@
 
 #include "fast/Fast3dWindow.h"
 #include "fast/Shading.h"
+#include "fast/NodeMaterials.h"
 
 #define ARRAY_COUNT(arr) (int32_t)(sizeof(arr) / sizeof(arr[0]))
 
@@ -85,7 +86,7 @@ bool GfxRenderingAPIMetal::MetalInit(SDL_Renderer* renderer) {
     mReadbackQueue = mDevice->newCommandQueue();
 
     for (size_t i = 0; i < kMaxVertexBufferPoolSize; i++) {
-        MTL::Buffer* new_buffer = mDevice->newBuffer(256 * 64 * 3 * sizeof(float) * 50, MTL::ResourceStorageModeShared);
+        MTL::Buffer* new_buffer = mDevice->newBuffer(256 * 80 * 3 * sizeof(float) * 50, MTL::ResourceStorageModeShared);
         mVertexBufferPool[i] = new_buffer;
     }
 
@@ -234,6 +235,21 @@ struct ShaderProgram* GfxRenderingAPIMetal::CreateAndLoadNewShader(uint64_t shad
         SPDLOG_ERROR("Failed to compile shader library, error {}",
                      error->localizedDescription()->cString(NS::UTF8StringEncoding));
 
+    if (library == nullptr && CCFeaturesUseNodes(cc_features)) {
+        // A mod's program that doesn't compile: draw the material without it.
+        DisableNodeMaterial(cc_features.node_material,
+                            error != nullptr ? error->localizedDescription()->cString(NS::UTF8StringEncoding)
+                                             : "unknown error");
+        autorelease_pool->release();
+        const uint64_t plain = WithNodeMaterial(shader_id1, 0);
+        ShaderProgram* prg = LookupShader(shader_id0, plain);
+        if (prg == nullptr) {
+            return CreateAndLoadNewShader(shader_id0, plain);
+        }
+        LoadShader(prg);
+        return prg;
+    }
+
     MTL::RenderPipelineDescriptor* pipeline_descriptor = MTL::RenderPipelineDescriptor::alloc()->init();
     MTL::Function* vertexFunc = library->newFunction(NS::String::string("vertexShader", NS::UTF8StringEncoding));
     MTL::Function* fragmentFunc = library->newFunction(NS::String::string("fragmentShader", NS::UTF8StringEncoding));
@@ -274,6 +290,12 @@ struct ShaderProgram* GfxRenderingAPIMetal::CreateAndLoadNewShader(uint64_t shad
     prg->usedTextures[SHADER_MATERIAL_TEXTURE] = prg->usedTextures[SHADER_NORMAL_TEXTURE];
     prg->numInputs = cc_features.numInputs;
     prg->numFloats = numFloats;
+    if (CCFeaturesUseNodes(cc_features)) {
+        prg->nodeMaterial = cc_features.node_material;
+        for (size_t i = 0; i < GetNodeMaterial(prg->nodeMaterial)->images.size(); i++) {
+            prg->usedTextures[SHADER_FIRST_NODE_TEXTURE + i] = true;
+        }
+    }
 
     // Prepoluate pipeline state cache with program and available msaa levels
     for (int i = 0; i < ARRAY_COUNT(mMsaaNumQualityLevels); i++) {
@@ -325,6 +347,10 @@ struct ShaderProgram* GfxRenderingAPIMetal::LookupShader(uint64_t shader_id0, ui
 
 bool GfxRenderingAPIMetal::ShaderUsesNormals(struct ShaderProgram* prg) {
     return ((struct ShaderProgramMetal*)prg)->usesNormals;
+}
+
+int GfxRenderingAPIMetal::ShaderNodeMaterial(struct ShaderProgram* prg) {
+    return ((struct ShaderProgramMetal*)prg)->nodeMaterial;
 }
 
 void GfxRenderingAPIMetal::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numInputs, bool usedTextures[2]) {

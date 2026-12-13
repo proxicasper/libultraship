@@ -21,6 +21,7 @@
 #include <ship/resource/ResourceManager.h>
 #include "spdlog/spdlog.h"
 #include "fast/interpreter.h"
+#include "fast/NodeMaterials.h"
 // MARK: - String Helpers
 
 #define RAND_NOISE                                                                                                  \
@@ -206,6 +207,7 @@ MTL::VertexDescriptor* gfx_metal_build_shader(std::string& result, size_t& numFl
     vertex_descriptor = MTL::VertexDescriptor::vertexDescriptor();
     vertex_index = 0;
     raw_numFloats = 0;
+    const Fast::NodeMaterial* node = CCFeaturesUseNodes(cc_features) ? Fast::GetNodeMaterial(cc_features.node_material) : nullptr;
 
     prism::Processor processor;
     prism::ContextItems context = {
@@ -235,6 +237,10 @@ MTL::VertexDescriptor* gfx_metal_build_shader(std::string& result, size_t& numFl
         { "o_invisible", cc_features.opt_invisible },
         { "o_grayscale", cc_features.opt_grayscale },
         { "o_normals", CCFeaturesUseNormals(cc_features) },
+        { "o_nodes", node != nullptr },
+        { "o_node_images", node != nullptr ? (int)node->images.size() : 0 },
+        { "o_node_soft", node != nullptr && node->code.find("nodeTextureSoft") != std::string::npos },
+        { "node_code", node != nullptr ? node->code : std::string() },
         { "o_prim_depth", cc_features.opt_prim_depth },
         { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },
