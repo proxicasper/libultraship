@@ -421,9 +421,10 @@ float3 surfaceStep(float2 uv, float3 pos, float depth, float2 px) {
     return ahead < behind ? worldAt(uv + px) - pos : pos - worldAt(uv - px);
 }
 
-// The colour of light this bright: all other light, with as much of the main light as that takes.
+// The colour of light this bright: all other light, with as much of the main light as that takes. Light stops at full,
+// each colour by itself, as it did on the surface: an evening sun has more red than fits.
 float3 lightColour(float level, float without) {
-    float3 c = P[33].rgb + P[32].rgb * saturate((level - without) / max(1.0 - without, 0.001));
+    float3 c = saturate(P[33].rgb + P[32].rgb * saturate((level - without) / max(1.0 - without, 0.001)));
     return c * (level / max(dot(c, float3(0.299, 0.587, 0.114)), 0.001));
 }
 
@@ -468,7 +469,7 @@ float3 shadowTint(float2 uv) {
     }
     // Brightness counts from 1: fully in the main light.
     float3 weights = float3(0.299, 0.587, 0.114);
-    float without = dot(P[33].rgb, weights) / max(dot(P[33].rgb + P[32].rgb, weights), 0.001);
+    float without = dot(P[33].rgb, weights) / max(dot(saturate(P[33].rgb + P[32].rgb), weights), 0.001);
     float tone = lerp(1.0, max(without, 0.4), P[30].w);
     float now = known ? told * told * (2.0 * 255.0 * 255.0 / (254.0 * 254.0)) : 1.0;
     // Shading is never darker than a shadow, or an edge would show where one turns into the other.
