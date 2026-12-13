@@ -243,7 +243,7 @@ struct PSOutput {
 struct Relit {
     float3 shade; // replaces the vertex colour's light
     float3 glow;  // added to the finished colour
-    float3 dark;  // the light that is left where something blocks the main one
+    float3 even;  // the light with nothing turned away from the main one
 };
 
 float3 celUnit(float3 v) {
@@ -307,7 +307,7 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     float3 shadeB = lerp(ca * fill, cb * level, bandB);
     r.shade = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong) * (1.0 - lit)) + lerp(shadeB, shadeA, keyA));
     r.glow = lerp(cb, ca, keyA) * lit * contrast * 0.5 * p.w * outline;
-    r.dark = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong)) + lerp(ca, cb, keyA) * fill);
+    r.even = saturate(base + lerp(cb, ca, keyA) * level);
     return r;
 }
 // Material maps: red occlusion, green roughness, blue metal.
@@ -463,12 +463,11 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                 + input.colB * (max(dot(bumpN, input.lightB), 0.0) - max(input.lightB.z, 0.0)));
             relit.glow = float3(0.0, 0.0, 0.0);
             bool mainIsA = dot(input.colA - input.colB, float3(0.299, 0.587, 0.114)) >= 0.0;
-            float3 mainLight = mainIsA ? input.colA * max(dot(bumpN, input.lightA), 0.0) : input.colB * max(dot(bumpN, input.lightB), 0.0);
-            relit.dark = max(relit.shade - mainLight, float3(0.0, 0.0, 0.0));
+            relit.even = clamp(ambientLight + (mainIsA ? input.colA : input.colB) * shading[1].w, 0.0, 1.0);
         }
         relit.shade = max(relit.shade - ambientLight * (1.0 - materialMap.r), 0.0);
         relit.glow *= 1.0 - materialMap.b;
-        relit.dark = max(relit.dark - ambientLight * (1.0 - materialMap.r), float3(0.0, 0.0, 0.0));
+        relit.even = max(relit.even - ambientLight * (1.0 - materialMap.r), float3(0.0, 0.0, 0.0));
         @for(i in 0..o_inputs)
             if (abs(abs(input.view.w) - float(@{i + 1})) < 0.5) input.input@{i + 1}.rgb = relit.shade;
         @end
@@ -526,7 +525,7 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     // TODO discard if alpha is 0?
 
     @if(o_normals)
-        float3 dark = texel.rgb * min(relit.dark / max(relit.shade, float3(0.02, 0.02, 0.02)), float3(1.0, 1.0, 1.0));
+        float3 even = texel.rgb * (relit.even / max(relit.shade, float3(0.05, 0.05, 0.05)));
         if (dot(input.view.xyz, input.view.xyz) > 0.0001 && any(materialMap.rgb != float3(1.0, 1.0, 0.0))) {
             texel.rgb = materialColor(texel.rgb, relit.shade, ambientLight, bumpN, input.view.xyz, input.lightA,
                                       input.lightB, input.colA, input.colB, materialMap, shading[1].y,
@@ -536,11 +535,10 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         @if(o_textures[0])
             float3 emission = g_textureEmission0.Sample(g_samplerEmission0, tc0).rgb;
             texel.rgb = addEmission(texel.rgb, emission);
-            dark = addEmission(dark, emission);
         @end
     @end
     @if(o_fog)
-        @if(o_normals) dark = lerp(dark, input.fog.rgb, input.fog.a);
+        @if(o_normals) even = lerp(even, input.fog.rgb, input.fog.a);
         @if(o_alpha)
             texel = float4(lerp(texel.rgb, input.fog.rgb, input.fog.a), texel.a);
         @else
@@ -568,20 +566,23 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         @end
     @end
 
-    // In a solid pixel's alpha: how bright it stays where the main light is blocked, for the shadows Godlight
-    // casts (see shadowTint). 1 for scenery and for what that light doesn't shade.
-    float stays = 1.0;
+    // In a solid pixel's alpha: how brightly it is lit, for the shadows Godlight casts (see shadowTint). 1 where
+    // that isn't known, 0 for what glows by itself.
+    float told = 1.0;
     @if(o_normals)
-        bool scenery = abs(abs(input.view.w) - floor(abs(input.view.w) + 0.5)) > 0.1;
-        if (shading[1].z > 0.5 && !scenery && dot(input.view.xyz, input.view.xyz) > 0.0001 &&
+        if (shading[1].z > 0.5 && dot(input.view.xyz, input.view.xyz) > 0.0001 &&
             dot(input.colA + input.colB, float3(1.0, 1.0, 1.0)) > 0.0) {
             float3 weights = float3(0.299, 0.587, 0.114);
-            stays = clamp(dot(dark, weights) / max(dot(texel.rgb, weights), 0.004), 0.0, 1.0) * 254.0 / 255.0;
+            float brightness = dot(texel.rgb, weights);
+            told = clamp(sqrt(brightness / max(dot(even, weights), 0.004) * 0.5), 0.01, 1.0) * 254.0 / 255.0;
+            @if(o_textures[0])
+                if (dot(emission, weights) > brightness * 0.5) told = 0.0;
+            @end
         }
     @end
     PSOutput output;
     @if(o_alpha)
-        @if(o_texture_edge && !o_noise && !o_invisible) texel.a = stays;
+        @if(o_texture_edge && !o_noise && !o_invisible) texel.a = told;
         @if(srgb_mode)
             output.color = fromLinear(texel);
         @else
@@ -589,9 +590,9 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         @end
     @else
         @if(srgb_mode)
-            output.color = fromLinear(float4(texel, stays));
+            output.color = fromLinear(float4(texel, told));
         @else
-            output.color = float4(texel, stays);
+            output.color = float4(texel, told);
         @end
     @end
     @if(o_prim_depth)

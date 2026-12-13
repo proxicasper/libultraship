@@ -54,6 +54,7 @@ struct PostFxSettings {
     float shadowContrast = 1.0f; // 0..1: 0 while no light is the main one (dawn, dusk) or it is overcast
     float toLight[3] = { 0.0f, 1.0f, 0.0f };
     float lightColor[3] = { 1.0f, 1.0f, 1.0f };
+    float shadowEvenLight = 0.9f; // how much of its colour reaches a surface lit by it
     float shadeColor[3] = { 0.4f, 0.4f, 0.4f }; // all other light: what is left in a shadow
     bool lightBeams = false;                    // the light also shows in the air (outdoors)
     ShadowLamp lamp;                            // the strongest lamp near the player

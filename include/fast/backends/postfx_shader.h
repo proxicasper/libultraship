@@ -413,20 +413,32 @@ float3 lampTint(float3 pos, float3 n) {
     return lerp(float3(1.0, 1.0, 1.0), other / max(other + P[38].rgb, float3(0.001, 0.001, 0.001)), shade * strength);
 }
 
-// What to multiply the picture with: 1 in the light; in a shadow, what is left without the main light.
+// The step to the next pixel of the same surface, right or left (or down or up): the side that carries on in a straight
+// line, so a surface keeps its direction right up to where another one meets it.
+float3 surfaceStep(float2 uv, float3 pos, float depth, float2 px) {
+    float ahead = abs(2.0 * DEPTH(uv + px) - DEPTH(uv + 2.0 * px) - depth);
+    float behind = abs(2.0 * DEPTH(uv - px) - DEPTH(uv - 2.0 * px) - depth);
+    return ahead < behind ? worldAt(uv + px) - pos : pos - worldAt(uv - px);
+}
+
+// The colour of light this bright: all other light, with as much of the main light as that takes.
+float3 lightColour(float level, float without) {
+    float3 c = P[33].rgb + P[32].rgb * saturate((level - without) / max(1.0 - without, 0.001));
+    return c * (level / max(dot(c, float3(0.299, 0.587, 0.114)), 0.001));
+}
+
+// What to multiply the picture with: 1 in the light; in a shadow, what is left without the main light. Surfaces say
+// how brightly they are lit (see tellLight in Shading.h), so a shadow has the same tone wherever it falls, with no
+// second, shaded side on what is in it.
 float3 shadowTint(float2 uv) {
     float d = DEPTH(uv);
-    if (d >= 0.9999) {
+    float told = TEX(uTex1, uv).a;
+    if (d >= 0.9999 || told < 0.002) {
         return float3(1.0, 1.0, 1.0);
     }
     float3 pos = worldAt(uv);
-    // The way the surface faces, from its neighbours; the closer one on each side, so edges stay clean.
     float2 px = P[0].xy;
-    float3 right = worldAt(uv + float2(px.x, 0.0)) - pos;
-    float3 left = pos - worldAt(uv - float2(px.x, 0.0));
-    float3 down = worldAt(uv + float2(0.0, px.y)) - pos;
-    float3 up = pos - worldAt(uv - float2(0.0, px.y));
-    float3 n = cross(dot(right, right) < dot(left, left) ? right : left, dot(down, down) < dot(up, up) ? down : up);
+    float3 n = cross(surfaceStep(uv, pos, d, float2(px.x, 0.0)), surfaceStep(uv, pos, d, float2(0.0, px.y)));
     n = n / max(length(n), 1.0e-6);
     float3 toEye = P[30].xyz - pos;
     if (dot(n, toEye) < 0.0) {
@@ -434,35 +446,34 @@ float3 shadowTint(float2 uv) {
     }
     float3 tint = lampTint(pos, n);
     float facing = dot(n, P[31].xyz);
-    // The game already leaves what faces away from the light dark.
+    bool known = told < 0.998;
+    // What doesn't say how it is lit was painted dark where it faces away from the light.
     float lightHere = smoothstep(0.0, 0.25, facing);
-    // Models say themselves how bright they stay without the main light (see keepStays in Shading.h). Taking away just
-    // that light leaves no second, shaded side on them in a shadow.
-    float stays = TEX(uTex1, uv).a;
-    bool shaded = stays < 0.998;
-    FX_BRANCH if ((lightHere <= 0.0 && !shaded) || P[30].w <= 0.0) {
+    FX_BRANCH if ((lightHere <= 0.0 && !known) || P[30].w * P[31].w <= 0.0) {
         return tint;
     }
     float coarse = shadowPlace(pos).w;
     float texel = P[29].w * (coarse > 0.5 ? 1.0 / P[29].x : 1.0);
     // Off the surface a little, more at a grazing angle, so it doesn't shade itself.
     float3 from = pos + n * texel * (1.0 + 2.0 * (1.0 - saturate(facing))) + P[31].xyz * texel * 1.5;
-    if (shaded) {
+    if (known) {
         // Where its triangles turn away from the light a model would shade itself in flat patches: start further out.
         from += P[31].xyz * (30.0 * (1.0 - lightHere));
     }
     float4 place = shadowPlace(from);
-    if (place.w > 1.5) {
-        return tint;
-    }
-    float shade = 1.0 - lightReaching(place);
+    float shade = place.w > 1.5 ? 0.0 : 1.0 - lightReaching(place);
     shade *= 1.0 - smoothstep(3500.0, 6000.0, length(toEye)); // fades before the map ends
-    if (shaded) {
-        return tint * lerp(1.0, min(stays * 255.0 / 254.0, 1.0), shade * saturate(P[30].w / 0.3));
+    if (!known) {
+        shade *= lightHere;
     }
-    shade *= lightHere * P[30].w;
-    float3 left0 = P[33].rgb / max(P[33].rgb + P[32].rgb * 0.8, float3(0.001, 0.001, 0.001));
-    return tint * lerp(float3(1.0, 1.0, 1.0), left0, shade);
+    // Brightness counts from 1: fully in the main light.
+    float3 weights = float3(0.299, 0.587, 0.114);
+    float without = dot(P[33].rgb, weights) / max(dot(P[33].rgb + P[32].rgb, weights), 0.001);
+    float tone = lerp(1.0, max(without, 0.4), P[30].w);
+    float now = known ? told * told * (2.0 * 255.0 * 255.0 / (254.0 * 254.0)) : 1.0;
+    // Shading is never darker than a shadow, or an edge would show where one turns into the other.
+    float wanted = lerp(now, lerp(max(now, tone), tone, shade), P[31].w);
+    return tint * min(lightColour(wanted, without) / max(lightColour(now, without), float3(0.001, 0.001, 0.001)), 4.0);
 }
 
 // How much of the way to a pixel lies in the light, 0..1; further away counts for more air.
@@ -558,8 +569,8 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
         return float4(saturate(drawSky(viewDirection(vUv))), 1.0);
     }
     if (PASS == 8) {
-        // 8: shadows of the main light, multiplied with the game's picture
-        return float4(shadowTint(vUv), 1.0);
+        // 8: the game's picture with the shadows of the main light
+        return float4(TEX(uTex1, vUv).rgb * shadowTint(vUv), 1.0);
     }
     if (PASS == 9) {
         // 9: light in the air

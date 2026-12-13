@@ -220,7 +220,7 @@
 struct Relit {
     float3 shade; // replaces the vertex colour's light
     float3 glow;  // added to the finished colour
-    float3 dark;  // the light that is left where something blocks the main one
+    float3 even;  // the light with nothing turned away from the main one
 };
 
 float3 celUnit(float3 v) {
@@ -284,7 +284,7 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     float3 shadeB = lerp(ca * fill, cb * level, bandB);
     r.shade = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong) * (1.0 - lit)) + lerp(shadeB, shadeA, keyA));
     r.glow = lerp(cb, ca, keyA) * lit * contrast * 0.5 * p.w * outline;
-    r.dark = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong)) + lerp(ca, cb, keyA) * fill);
+    r.even = saturate(base + lerp(cb, ca, keyA) * level);
     return r;
 }
 // Material maps: red occlusion, green roughness, blue metal.
@@ -422,12 +422,11 @@ float3 addEmission(float3 color, float3 emission) {
                                                 + vColB * (max(dot(bumpN, vLightB), 0.0) - max(vLightB.z, 0.0)), 0.0, 1.0);
                 relit.glow = vec3(0.0);
                 bool mainIsA = dot(vColA - vColB, vec3(0.299, 0.587, 0.114)) >= 0.0;
-                vec3 mainLight = mainIsA ? vColA * max(dot(bumpN, vLightA), 0.0) : vColB * max(dot(bumpN, vLightB), 0.0);
-                relit.dark = max(relit.shade - mainLight, vec3(0.0, 0.0, 0.0));
+                relit.even = clamp(ambientLight + (mainIsA ? vColA : vColB) * uShading[1].w, 0.0, 1.0);
             }
             relit.shade = max(relit.shade - ambientLight * (1.0 - materialMap.r), 0.0);
             relit.glow *= 1.0 - materialMap.b;
-            relit.dark = max(relit.dark - ambientLight * (1.0 - materialMap.r), vec3(0.0, 0.0, 0.0));
+            relit.even = max(relit.even - ambientLight * (1.0 - materialMap.r), vec3(0.0, 0.0, 0.0));
             @for(i in 0..o_inputs)
                 if (abs(abs(vView.w) - float(@{i + 1})) < 0.5) cInput@{i + 1}.rgb = relit.shade;
                 #define vInput@{i + 1} cInput@{i + 1}
@@ -482,7 +481,7 @@ float3 addEmission(float3 color, float3 emission) {
         // TODO discard if alpha is 0?
 
         @if(o_normals)
-            vec3 dark = texel.rgb * min(relit.dark / max(relit.shade, vec3(0.02, 0.02, 0.02)), vec3(1.0, 1.0, 1.0));
+            vec3 even = texel.rgb * (relit.even / max(relit.shade, vec3(0.05, 0.05, 0.05)));
             if (dot(vView.xyz, vView.xyz) > 0.0001 && materialMap.rgb != vec3(1.0, 1.0, 0.0)) {
                 texel.rgb = materialColor(texel.rgb, relit.shade, ambientLight, bumpN, vView.xyz, vLightA, vLightB, vColA,
                                           vColB, materialMap, uShading[1].y, vView.w > 0.0 ? 1.0 : 0.0);
@@ -491,12 +490,11 @@ float3 addEmission(float3 color, float3 emission) {
             @if(o_textures[0])
                 vec3 emission = texture(uTexEmission0, vTexCoordAdj0).rgb;
                 texel.rgb = addEmission(texel.rgb, emission);
-                dark = addEmission(dark, emission);
             @end
         @end
 
         @if(o_fog)
-            @if(o_normals) dark = mix(dark, vFog.rgb, vFog.a);
+            @if(o_normals) even = mix(even, vFog.rgb, vFog.a);
             @if(o_alpha)
                 texel = vec4(mix(texel.rgb, vFog.rgb, vFog.a), texel.a);
             @else
@@ -518,15 +516,18 @@ float3 addEmission(float3 color, float3 emission) {
             texel.rgb = mix(texel.rgb, new_texel, vGrayscaleColor.a);
         @end
 
-        // In a solid pixel's alpha: how bright it stays where the main light is blocked, for the shadows Godlight
-        // casts (see shadowTint). 1 for scenery and for what that light doesn't shade.
-        float stays = 1.0;
+        // In a solid pixel's alpha: how brightly it is lit, for the shadows Godlight casts (see shadowTint). 1 where
+        // that isn't known, 0 for what glows by itself.
+        float told = 1.0;
         @if(o_normals)
-            bool scenery = abs(abs(vView.w) - floor(abs(vView.w) + 0.5)) > 0.1;
-            if (uShading[1].z > 0.5 && !scenery && dot(vView.xyz, vView.xyz) > 0.0001 &&
+            if (uShading[1].z > 0.5 && dot(vView.xyz, vView.xyz) > 0.0001 &&
                 dot(vColA + vColB, vec3(1.0, 1.0, 1.0)) > 0.0) {
                 vec3 weights = vec3(0.299, 0.587, 0.114);
-                stays = clamp(dot(dark, weights) / max(dot(texel.rgb, weights), 0.004), 0.0, 1.0) * 254.0 / 255.0;
+                float brightness = dot(texel.rgb, weights);
+                told = clamp(sqrt(brightness / max(dot(even, weights), 0.004) * 0.5), 0.01, 1.0) * 254.0 / 255.0;
+                @if(o_textures[0])
+                    if (dot(emission, weights) > brightness * 0.5) told = 0.0;
+                @end
             }
         @end
         @if(o_alpha)
@@ -536,10 +537,10 @@ float3 addEmission(float3 color, float3 emission) {
             @if(o_invisible)
                 texel.a = 0.0;
             @end
-            @if(o_texture_edge && !o_noise && !o_invisible) texel.a = stays;
+            @if(o_texture_edge && !o_noise && !o_invisible) texel.a = told;
             @{vOutColor} = texel;
         @else
-            @{vOutColor} = vec4(texel, stays);
+            @{vOutColor} = vec4(texel, told);
         @end
 
         @if(srgb_mode)

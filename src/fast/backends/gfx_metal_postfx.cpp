@@ -195,15 +195,6 @@ MTL::RenderPipelineState* MakePipeline(MTL::Device* device, int pass) {
     desc->setVertexFunction(vertexFunction);
     desc->setFragmentFunction(fragmentFunction);
     desc->colorAttachments()->object(0)->setPixelFormat(kColorFormat);
-    if (pass == POSTFX_PASS_SHADOW) {
-        // Picture = picture * what the pass returns.
-        MTL::RenderPipelineColorAttachmentDescriptor* color = desc->colorAttachments()->object(0);
-        color->setBlendingEnabled(true);
-        color->setSourceRGBBlendFactor(MTL::BlendFactorZero);
-        color->setDestinationRGBBlendFactor(MTL::BlendFactorSourceColor);
-        color->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
-        color->setDestinationAlphaBlendFactor(MTL::BlendFactorZero);
-    }
     error = nullptr;
     MTL::RenderPipelineState* pipeline = device->newRenderPipelineState(desc, &error);
     if (pipeline == nullptr) {

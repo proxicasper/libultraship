@@ -135,7 +135,6 @@ struct PostFxD3D11 {
     ComPtr<ID3D11Buffer> casterVertices;
     size_t casterRoom = 0; // vertices that fit
     ComPtr<ID3D11DepthStencilState> casterDepthState;
-    ComPtr<ID3D11BlendState> multiply;
     Target shadowMap;
     Target picture; // a copy of the game's picture, to read while it is drawn to
     int pictureWidth = 0, pictureHeight = 0;
@@ -296,20 +295,6 @@ bool InitShadows(ID3D11Device* device, pD3DCompile compile, PostFxD3D11& fx) {
     depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
     depthDesc.DepthFunc = D3D11_COMPARISON_LESS;
     if (FAILED(device->CreateDepthStencilState(&depthDesc, fx.casterDepthState.GetAddressOf()))) {
-        return false;
-    }
-
-    // Picture = picture * what the pass returns.
-    D3D11_BLEND_DESC blendDesc = {};
-    blendDesc.RenderTarget[0].BlendEnable = true;
-    blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
-    blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;
-    blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device->CreateBlendState(&blendDesc, fx.multiply.GetAddressOf()))) {
         return false;
     }
 
@@ -677,7 +662,6 @@ bool GfxRenderingAPIDX11::DrawShadows(int fbId, const ShadowCasters& casters, co
         float params[kPostFxParams][4] = {};
         FillShadowParams(s, w, h, params);
         BeginPasses(mContext.Get(), fx);
-        mContext->OMSetBlendState(fx.multiply.Get(), nullptr, 0xFFFFFFFF);
         ok = DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, fb.render_target_view.Get(), views, params);
     }
     ID3D11Buffer* const noBuffer = nullptr;

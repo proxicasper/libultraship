@@ -2156,6 +2156,56 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     v->v = t;
 }
 
+// Some scenes paint shadows on the ground with corners that face nowhere (a normal of 0, 0, 0), so no light falls on
+// them. Copies the triangle to `out` with those corners facing up, lit by `amount` of the light, 0..1. False when there
+// is nothing to do.
+static bool LightPaintedShadow(LoadedVertex* const v[3], LoadedVertex out[3], float amount) {
+    bool painted[3];
+    int count = 0;
+    for (int i = 0; i < 3; i++) {
+        painted[i] = v[i]->nx == 0.0f && v[i]->ny == 0.0f && v[i]->nz == 0.0f;
+        count += painted[i];
+    }
+    if (count == 0 || count == 3) { // all three: the dark inside of a doorway
+        return false;
+    }
+    float a[3], b[3];
+    for (int k = 0; k < 3; k++) {
+        a[k] = v[1]->pos[k] - v[0]->pos[k];
+        b[k] = v[2]->pos[k] - v[0]->pos[k];
+    }
+    float n[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+    const float length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (length < 1e-3f || fabsf(n[1]) < 0.7f * length) {
+        return false;
+    }
+    for (float& c : n) {
+        c /= n[1] < 0.0f ? -length : length;
+    }
+    for (int i = 0; i < 3; i++) {
+        out[i] = *v[i];
+        if (!painted[i]) {
+            continue;
+        }
+        LoadedVertex& d = out[i];
+        d.nx = n[0];
+        d.ny = n[1];
+        d.nz = n[2];
+        float light[3] = {};
+        for (int li = 0; li < 2; li++) {
+            const float facing = std::max(n[0] * d.ldir[li][0] + n[1] * d.ldir[li][1] + n[2] * d.ldir[li][2], 0.0f);
+            for (int c = 0; c < 3; c++) {
+                d.lcol[li][c] *= amount;
+                light[c] += d.lcol[li][c] * facing * 255.0f;
+            }
+        }
+        d.color.r = (uint8_t)std::min(d.color.r + light[0], 255.0f);
+        d.color.g = (uint8_t)std::min(d.color.g + light[1], 255.0f);
+        d.color.b = (uint8_t)std::min(d.color.b + light[2], 255.0f);
+    }
+    return true;
+}
+
 // Light and view directions in each vertex's tangent space (T along +u, B along +v of the diffuse UVs).
 // out[i] = [L0.xyz, L1.xyz, colour0.rgb, colour1.rgb]. The caller zero-fills both; they stay zero (no
 // effect) when the vertex is not lit, or when the triangle has no usable UV mapping and isn't cel shaded.
@@ -2595,6 +2645,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     // Which of the combiner's inputs is the lit vertex colour, from 1; 0 when the material doesn't use it.
     int shade_input = 0;
     bool cel_shaded = false;
+    LoadedVertex relit[3];
     if (write_normals && !is_rect) {
         for (int j = 0; j < numInputs && shade_input == 0; j++) {
             if (comb->shader_input_mapping[0][j] == G_CCMUX_SHADE) {
@@ -2602,6 +2653,13 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             }
         }
         if (shade_input != 0) {
+            const float unpaint = GetShadingSettings().unpaintShadows;
+            if (unpaint > 0.0f && (mRsp->extra_geometry_mode & G_EX_SCENERY) != 0 &&
+                (mRsp->geometry_mode & G_LIGHTING) != 0 && LightPaintedShadow(v_arr, relit, unpaint)) {
+                v1 = v_arr[0] = &relit[0];
+                v2 = v_arr[1] = &relit[1];
+                v3 = v_arr[2] = &relit[2];
+            }
             cel_shaded = ComputeTangentSpaceLights(v_arr, ts_lights, ts_view);
         }
     }
@@ -2819,10 +2877,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             mBufVbo[mBufVboLen++] = ts_view[i][0];
             mBufVbo[mBufVboLen++] = ts_view[i][1];
             mBufVbo[mBufVboLen++] = ts_view[i][2];
-            // A quarter on top says it is scenery (see stays in the shader).
-            const bool scenery = shade_input != 0 && (mRsp->extra_geometry_mode & G_EX_SCENERY) != 0;
-            const float which = (float)shade_input + (scenery ? 0.25f : 0.0f);
-            mBufVbo[mBufVboLen++] = cel_shaded ? which : -which;
+            mBufVbo[mBufVboLen++] = cel_shaded ? (float)shade_input : -(float)shade_input;
             for (int k = 0; k < 12; k++) {
                 mBufVbo[mBufVboLen++] = ts_lights[i][k];
             }

@@ -16,16 +16,19 @@ struct ShadingSettings {
     bool materials = true;
     float shine = 1.0f; // strength of their reflections
 
-    // Solid pixels say in their alpha how bright they stay without the main light. For the shadows Godlight casts:
-    // in one, a model's own shading goes away. Drawing the shadows sets alpha back to 1.
-    bool keepStays = false;
+    // Solid pixels say in their alpha how brightly they are lit. For the shadows Godlight casts: in one, a surface's
+    // own shading goes away. Drawing the shadows sets alpha back to 1.
+    bool tellLight = false;
+    // How far real shadows replace the ones painted on the ground of some scenes, 0..1.
+    float unpaintShadows = 0.0f;
+    float evenLight = 1.0f; // without cel shading: how squarely the main light falls on level ground, 0..1
 };
 
 ShadingSettings& GetShadingSettings();
 
-// The settings as the default shader takes them: edge, softness, shadow, rim; 0, shine, keepStays, 0.
+// The settings as the default shader takes them: edge, softness, shadow, rim; 0, shine, tellLight, evenLight.
 inline void PackShading(const ShadingSettings& s, float out[8]) {
-    const float values[8] = { s.edge, s.softness, s.shadow, s.rim, 0.0f, s.shine, s.keepStays ? 1.0f : 0.0f, 0.0f };
+    const float values[8] = { s.edge, s.softness, s.shadow, s.rim, 0.0f, s.shine, s.tellLight ? 1.0f : 0.0f, s.evenLight };
     for (int i = 0; i < 8; i++) {
         out[i] = values[i];
     }

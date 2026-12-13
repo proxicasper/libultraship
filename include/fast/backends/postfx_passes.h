@@ -84,7 +84,7 @@ constexpr int kPostFxInputs = 8;
 //  P[26..28] world position -> (u, v, depth) in the fine shadow map
 //  P[29] coarse shadow map (scale, offset u, offset v), size of a fine map's pixel in the world
 //  P[30] camera position, shadow strength
-//  P[31] direction to the light, strength of the light in the air
+//  P[31] direction to the light, strength of the light in the air (shadows: how far there is a main light)
 //  P[32] light colour
 //  P[33] colour of all other light
 //  P[34..36] world position -> (u, v, 1) * distance in the lamp's shadow map
@@ -236,7 +236,7 @@ inline void FillPostFxParams(const PostFxSettings& s, const PostFxFrame& f, floa
         P[38][i] = s.lamp.color[i];
     }
     P[29][3] = s.shadow.texel;
-    P[30][3] = s.shadowStrength * s.shadowContrast;
+    P[30][3] = s.shadowStrength;
     P[31][3] = 0.0f;
     P[37][3] = s.lamp.radius;
     P[38][3] = s.lamp.strength * s.shadowStrength;
@@ -261,6 +261,10 @@ inline void FillShadowParams(const PostFxSettings& s, int w, int h, float (&P)[k
     P[0][0] = 1.0f / (float)w;
     P[0][1] = 1.0f / (float)h;
     P[1][3] = (float)POSTFX_PASS_SHADOW;
+    P[31][3] = s.shadowContrast;
+    for (int i = 0; i < 3; i++) {
+        P[32][i] *= s.shadowEvenLight;
+    }
     P[2][2] = s.shadow.zNear;
     P[2][3] = s.shadow.zFar;
 }

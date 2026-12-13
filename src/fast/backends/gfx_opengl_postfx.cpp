@@ -509,10 +509,8 @@ bool GfxRenderingAPIOGL::DrawShadows(int fbId, const ShadowCasters& casters, con
     FillShadowParams(s, w, h, params);
     glUseProgram(sFx.program);
     glBindVertexArray(sFx.vao);
-    glEnable(GL_BLEND);
-    glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ONE, GL_ZERO);
-    DrawPass(pass, textures, params);
     glDisable(GL_BLEND);
+    DrawPass(pass, textures, params);
     return true;
 }
 
