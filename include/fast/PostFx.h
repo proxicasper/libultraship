@@ -8,6 +8,31 @@
 
 namespace Fast {
 
+// A direction the game sets every step, so pictures drawn in between can show it on the way there.
+struct MovingDirection {
+    float before[3] = { 0.0f, 1.0f, 0.0f };
+    float now[3] = { 0.0f, 1.0f, 0.0f };
+
+    // `to` is a unit vector. After a jump, such as a change of time, it doesn't travel.
+    void Set(const float to[3]) {
+        const bool jump = now[0] * to[0] + now[1] * to[1] + now[2] * to[2] < 0.999f;
+        for (int i = 0; i < 3; i++) {
+            before[i] = jump ? to[i] : now[i];
+            now[i] = to[i];
+        }
+    }
+    void At(float t, float out[3]) const {
+        for (int i = 0; i < 3; i++) {
+            out[i] = before[i] + (now[i] - before[i]) * t;
+        }
+    }
+    void Arrive() {
+        for (int i = 0; i < 3; i++) {
+            before[i] = now[i];
+        }
+    }
+};
+
 struct PostFxSettings {
     // Set by the game for frames that draw the world; effects are skipped otherwise
     // (title screen, file select).
@@ -52,7 +77,8 @@ struct PostFxSettings {
     // Its shadows. The light is set by the game: the sun or moon outdoors, the brighter light of a room indoors.
     float shadowStrength = 0.8f;
     float shadowContrast = 1.0f; // 0..1: 0 while no light is the main one (dawn, dusk) or it is overcast
-    float toLight[3] = { 0.0f, 1.0f, 0.0f };
+    float toLight[3] = { 0.0f, 1.0f, 0.0f }; // set by the renderer for every drawn frame, from lightPath
+    MovingDirection lightPath;
     float lightColor[3] = { 1.0f, 1.0f, 1.0f };
     float shadowEvenLight = 0.9f; // how much of its colour reaches a surface lit by it
     float shadeColor[3] = { 0.4f, 0.4f, 0.4f }; // all other light: what is left in a shadow
@@ -107,7 +133,12 @@ struct PostFxSettings {
     float cloudCover = 0.0f; // 0..1
     float starsVisible = 0.0f; // 0..1, night only
     // Sun, drawn by the effects (the game's own sun is hidden while they draw the sky).
-    float sunDirection[3] = { 0.0f, 1.0f, 0.0f }; // game space, +Y up
+    float sunDirection[3] = { 0.0f, 1.0f, 0.0f }; // game space, +Y up; set by the renderer, from sunPath
+    MovingDirection sunPath;
+    // The game rounds the directions its sun and moon shine in to whole numbers, which jump about. Lights that come
+    // from sunLightRounded, or the opposite way, come from the exact sunPath instead.
+    bool exactSunLight = false;
+    int8_t sunLightRounded[3] = { 0, 0, 0 };
     float sunVisible = 0.0f;                     // 0..1
     // Set by the renderer for every drawn frame (so they follow frame interpolation), from the
     // camera matrix in use when the sky snapshot is copied. View direction through screen

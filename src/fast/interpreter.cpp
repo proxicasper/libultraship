@@ -1581,6 +1581,15 @@ void Interpreter::MatrixMul(float res[4][4], const float a[4][4], const float b[
 
 void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
     float light_dir[3] = { light->dir[0] / 127.0f, light->dir[1] / 127.0f, light->dir[2] / 127.0f };
+    const PostFxSettings& fx = GetPostFxSettings();
+    if (fx.exactSunLight) {
+        const int8_t* sun = fx.sunLightRounded;
+        const bool isSun = light->dir[0] == sun[0] && light->dir[1] == sun[1] && light->dir[2] == sun[2];
+        const bool isMoon = light->dir[0] == -sun[0] && light->dir[1] == -sun[1] && light->dir[2] == -sun[2];
+        for (int i = 0; i < 3 && (isSun || isMoon); i++) {
+            light_dir[i] = isSun ? fx.sunDirection[i] : -fx.sunDirection[i];
+        }
+    }
 
     Interpreter::TransposedMatrixMul(coeffs, light_dir,
                                      mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1]);
@@ -6010,6 +6019,9 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mGetPixelDepthCached.clear();
 
     mCurMtxReplacements = &mtx_replacements;
+    PostFxSettings& fx = GetPostFxSettings();
+    fx.lightPath.At(mInterpolationT, fx.toLight);
+    fx.sunPath.At(mInterpolationT, fx.sunDirection);
 
     mRapi->UpdateFramebufferParameters(0, mGfxCurrentWindowDimensions.width, mGfxCurrentWindowDimensions.height, 1,
                                        false, true, true, !mRendersToFb);
@@ -6078,6 +6090,10 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
 }
 
 void Interpreter::EndFrame() {
+    if (mInterpolationT >= 1.0f) {
+        GetPostFxSettings().lightPath.Arrive();
+        GetPostFxSettings().sunPath.Arrive();
+    }
     mRapi->EndFrame();
     mWapi->SwapBuffersBegin();
     mRapi->FinishRender();
