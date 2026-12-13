@@ -2886,7 +2886,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             mBufVbo[mBufVboLen++] = ts_view[i][0];
             mBufVbo[mBufVboLen++] = ts_view[i][1];
             mBufVbo[mBufVboLen++] = ts_view[i][2];
-            mBufVbo[mBufVboLen++] = cel_shaded ? (float)shade_input : -(float)shade_input;
+            // A quarter on top says it is scenery.
+            const bool scenery = shade_input != 0 && (mRsp->extra_geometry_mode & G_EX_SCENERY) != 0;
+            const float which = (float)shade_input + (scenery ? 0.25f : 0.0f);
+            mBufVbo[mBufVboLen++] = cel_shaded ? which : -which;
             for (int k = 0; k < 12; k++) {
                 mBufVbo[mBufVboLen++] = ts_lights[i][k];
             }

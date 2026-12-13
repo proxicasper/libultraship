@@ -274,7 +274,7 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     float lit = lerp(bandB, bandA, keyA);
     float fill = lerp(0.9, 0.45, contrast);
 
-    // Outlines: surfaces turned well away from the eye, on the lit side.
+    // Rim light: from behind, it draws a bright line along the edges it reaches around.
     float facing = 1.0 - abs(dot(n, v));
     float facingWidth = fwidth(facing) + 0.01;
     float outline = smoothstep(0.7 - facingWidth, 0.7 + facingWidth, facing);
@@ -283,7 +283,9 @@ Relit celShade(float3 base, float3 n, float3 view, float3 la, float3 lb, float3 
     float3 shadeA = lerp(cb * fill, ca * level, bandA);
     float3 shadeB = lerp(ca * fill, cb * level, bandB);
     r.shade = saturate(base * (1.0 - p.z * contrast * lerp(0.4, 1.0, strong) * (1.0 - lit)) + lerp(shadeB, shadeA, keyA));
-    r.glow = lerp(cb, ca, keyA) * lit * contrast * 0.5 * p.w * outline;
+    float reach = smoothstep(-0.1, 0.2, lerp(dB, dA, keyA));
+    float behind = 1.0 - smoothstep(-0.35, 0.35, dot(v, celUnit(lerp(lb, la, keyA))));
+    r.glow = lerp(cb, ca, keyA) * reach * behind * contrast * p.w * outline;
     r.even = saturate(base + lerp(cb, ca, keyA) * level);
     return r;
 }
@@ -425,6 +427,7 @@ float3 addEmission(float3 color, float3 emission) {
                 relit.even = clamp(ambientLight + (mainIsA ? vColA : vColB) * uShading[1].w, 0.0, 1.0);
             }
             relit.shade = max(relit.shade - ambientLight * (1.0 - materialMap.r), 0.0);
+            if (abs(abs(vView.w) - floor(abs(vView.w) + 0.5)) > 0.1) relit.glow *= 0.0; // not for scenery
             relit.glow *= 1.0 - materialMap.b;
             relit.even = max(relit.even - ambientLight * (1.0 - materialMap.r), vec3(0.0, 0.0, 0.0));
             @for(i in 0..o_inputs)

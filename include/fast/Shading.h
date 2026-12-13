@@ -10,7 +10,7 @@ struct ShadingSettings {
     float edge = 0.1f;       // how far round to the light a surface must face to be lit, 0..1
     float softness = 0.02f;  // half the width of the edge between light and shadow, 0..1
     float shadow = 0.25f;    // how much darker than the game's ambient light shadows are, 0..1
-    float rim = 0.5f;        // light along outlines, 0..1
+    float rim = 0.5f;        // a bright outline while the light is behind, 0..1
 
     // Material maps: <texture>_orm and _glow resources in mods. Textures without one look as they always did.
     bool materials = true;
