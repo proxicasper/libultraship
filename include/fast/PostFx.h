@@ -43,6 +43,12 @@ struct PostFxSettings {
     float hazeDistance = 3500.0f;
     float hazeStart = 1500.0f;
 
+    // Godlight: beams of sunlight past whatever stands between the camera and the sun.
+    bool godlight = false;
+    float godlightStrength = 0.6f;
+    float godlightLength = 0.6f;  // how far the beams reach, in screen heights
+    float godlightWeather = 1.0f; // 0..1, set by the game: 0 when it is overcast
+
     bool grading = false;
     float saturation = 1.15f;
     float warmth = 0.03f;
@@ -90,7 +96,7 @@ struct PostFxSettings {
     float cloudCover = 0.0f; // 0..1
     float starsVisible = 0.0f; // 0..1, night only
     // Sun, drawn by the effects (the game's own sun is hidden while they draw the sky).
-    float sunDirection[3] = { 0.0f, 1.0f, 0.0f }; // in the sky's space, +Y up
+    float sunDirection[3] = { 0.0f, 1.0f, 0.0f }; // game space, +Y up
     float sunVisible = 0.0f;                     // 0..1
     // Set by the renderer for every drawn frame (so they follow frame interpolation), from the
     // camera matrix in use when the sky snapshot is copied. View direction through screen
@@ -106,7 +112,7 @@ struct PostFxSettings {
     float zFar = 12800.0f;
 
     bool Any() const {
-        return active && (bloom || ambientOcclusion || haze || grading || adjust || modernSky);
+        return active && (bloom || ambientOcclusion || haze || godlight || grading || adjust || modernSky);
     }
 };
 

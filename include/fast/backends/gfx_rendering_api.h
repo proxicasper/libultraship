@@ -87,6 +87,10 @@ class GfxRenderingAPI {
     virtual void* PostProcess(int fbId, const PostFxSettings& settings) {
         return GetFramebufferTextureId(fbId);
     }
+    // Artist Hub: draws the modern sky into framebuffer fbId, in the middle of the game's frame.
+    // drawingFbId is the framebuffer the game is drawing to, which carries on afterwards.
+    virtual void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) {
+    }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;
     virtual void SetTextureFilter(FilteringMode mode) = 0;

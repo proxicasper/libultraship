@@ -105,6 +105,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void* GetFramebufferTextureId(int fbId) override;
 #ifndef USE_OPENGLES
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
+    void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
 #endif
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;

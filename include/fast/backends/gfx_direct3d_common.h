@@ -120,6 +120,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
     void* GetFramebufferTextureId(int fbId) override;
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
+    void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
+    void RestoreGameState(const D3D11_VIEWPORT* viewport);
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;
     void SetTextureFilter(FilteringMode mode) override;

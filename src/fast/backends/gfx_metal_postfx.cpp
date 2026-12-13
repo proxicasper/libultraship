@@ -61,6 +61,7 @@ struct PostFx {
     depth2d<float> uTex4;
     texture2d<float> uTex5;
     texture2d<float> uTex6;
+    texture2d<float> uTex7;
 )MSL";
 
 const char* kPostFxMslTail = R"MSL(
@@ -83,7 +84,7 @@ fragment float4 postFxFragment(PostFxVertex in [[stage_in]], constant float4* pa
                                texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
                                texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]],
                                depth2d<float> t4 [[texture(4)]], texture2d<float> t5 [[texture(5)]],
-                               texture2d<float> t6 [[texture(6)]]) {
+                               texture2d<float> t6 [[texture(6)]], texture2d<float> t7 [[texture(7)]]) {
     PostFx fx;
     fx.P = params;
     fx.uTex0 = t0;
@@ -93,6 +94,7 @@ fragment float4 postFxFragment(PostFxVertex in [[stage_in]], constant float4* pa
     fx.uTex4 = t4;
     fx.uTex5 = t5;
     fx.uTex6 = t6;
+    fx.uTex7 = t7;
     return fx.postFxMain(in.uv, in.position.xy);
 }
 )MSL";
@@ -154,6 +156,26 @@ bool InitEffects(MTL::Device* device, PostFxMetal& fx) {
     fx.noTexture = MakeTexture(device, kColorFormat, 1, 1, MTL::TextureUsageShaderRead);
     fx.noDepth = MakeTexture(device, MTL::PixelFormatDepth32Float, 1, 1, MTL::TextureUsageShaderRead);
     return fx.noTexture != nullptr && fx.noDepth != nullptr;
+}
+
+// One full-screen pass into `target`, reading from `textures`.
+void DrawPass(MTL::CommandBuffer* commands, const PostFxMetal& fx, const PostFxPass& pass, MTL::Texture* target,
+              MTL::Texture* const (&textures)[POSTFX_TEX_COUNT], const float (&params)[kPostFxParams][4]) {
+    MTL::RenderPassDescriptor* desc = MTL::RenderPassDescriptor::renderPassDescriptor();
+    desc->colorAttachments()->object(0)->setTexture(target);
+    desc->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
+    desc->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+    MTL::RenderCommandEncoder* encoder = commands->renderCommandEncoder(desc);
+    encoder->setLabel(ToNs("Effects Pass"));
+    encoder->setRenderPipelineState(fx.pipelines[pass.type]);
+    encoder->setFragmentBytes(params, sizeof(params), 0);
+    for (int i = 0; i < kPostFxInputs; i++) {
+        MTL::Texture* input = textures[pass.inputs[i]];
+        // Input 4 is the depth.
+        encoder->setFragmentTexture(input != nullptr ? input : (i == 4 ? fx.noDepth : fx.noTexture), i);
+    }
+    encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
+    encoder->endEncoding();
 }
 
 } // namespace
@@ -245,7 +267,7 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
     }
     textures[POSTFX_SOURCE] = source.texture;
     textures[POSTFX_HUD_SNAPSHOT] = snapshotOf(s.hudSnapshotFb);
-    textures[POSTFX_SKY_SNAPSHOT] = s.modernSky ? snapshotOf(s.skySnapshotFb) : nullptr;
+    textures[POSTFX_SKY_SNAPSHOT] = PostFxWantsSky(s) ? snapshotOf(s.skySnapshotFb) : nullptr;
     textures[POSTFX_DEPTH] = hasDepth ? fx.depth : nullptr;
 
     const PostFxFrame frame = { w,
@@ -255,21 +277,7 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
                                 textures[POSTFX_SKY_SNAPSHOT] != nullptr,
                                 hasDepth };
     RunPostFxPasses(s, frame, [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
-        MTL::RenderPassDescriptor* desc = MTL::RenderPassDescriptor::renderPassDescriptor();
-        desc->colorAttachments()->object(0)->setTexture(textures[pass.target]);
-        desc->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
-        desc->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
-        MTL::RenderCommandEncoder* encoder = commands->renderCommandEncoder(desc);
-        encoder->setLabel(ToNs("Effects Pass"));
-        encoder->setRenderPipelineState(fx.pipelines[pass.type]);
-        encoder->setFragmentBytes(params, sizeof(params), 0);
-        for (int i = 0; i < kPostFxInputs; i++) {
-            MTL::Texture* input = textures[pass.inputs[i]];
-            // Input 4 is the depth.
-            encoder->setFragmentTexture(input != nullptr ? input : (i == 4 ? fx.noDepth : fx.noTexture), i);
-        }
-        encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
-        encoder->endEncoding();
+        DrawPass(commands, fx, pass, textures[pass.target], textures, params);
     });
 
     // Carry on drawing to the window where it was left. The descriptor already loads what is there.
@@ -291,6 +299,35 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
         GetPostFxSettings().menuBackdrop = (uintptr_t)fx.targets[POSTFX_MENU_SMOOTH];
     }
     return effects ? (void*)fx.targets[POSTFX_OUT] : GetFramebufferTextureId(fbId);
+}
+
+void GfxRenderingAPIMetal::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
+    if (mPostFx == nullptr) {
+        mPostFx = new PostFxMetal();
+    }
+    PostFxMetal& fx = *mPostFx;
+    const TextureDataMetal& target = mTextures[mFramebuffers[fbId].mTextureId];
+    FramebufferMetal& drawing = mFramebuffers[drawingFbId];
+    if (fx.failed || target.texture == nullptr || drawing.mCommandBuffer == nullptr ||
+        drawing.mCommandEncoder == nullptr) {
+        return;
+    }
+    if (!fx.initialized) {
+        fx.initialized = true;
+        if (!InitEffects(mDevice, fx)) {
+            fx.failed = true;
+            SPDLOG_ERROR("[effects] screen effects disabled: setup failed");
+            return;
+        }
+    }
+    const PostFxPass pass = { POSTFX_PASS_SKY, POSTFX_OUT, (int)target.width, (int)target.height, {} };
+    MTL::Texture* const textures[POSTFX_TEX_COUNT] = {};
+    float params[kPostFxParams][4] = {};
+    FillSkyParams(s, pass.width, pass.height, params);
+    // In the command buffer of the frame being drawn, so the sky is there when the frame uses it.
+    drawing.mCommandEncoder->endEncoding();
+    DrawPass(drawing.mCommandBuffer, fx, pass, target.texture, textures, params);
+    ResumeEncoder(drawingFbId);
 }
 
 } // namespace Fast

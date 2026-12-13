@@ -25,7 +25,7 @@ namespace {
 // In front of the shared shader (postfx_shader.h). One pixel shader is compiled per pass (PASS).
 const char* kPostFxHlslHead = R"HLSL(
 cbuffer PostFxCB : register(b3) {
-    float4 P[24];
+    float4 P[26];
 }
 Texture2D uTex0 : register(t0);
 Texture2D uTex1 : register(t1);
@@ -34,6 +34,7 @@ Texture2D uTex3 : register(t3);
 Texture2D uTex4 : register(t4);
 Texture2D uTex5 : register(t5);
 Texture2D uTex6 : register(t6);
+Texture2D uTex7 : register(t7);
 SamplerState uLinear : register(s0);
 SamplerState uNearest : register(s1);
 #define TEX(t, uv) t.SampleLevel(uLinear, uv, 0.0)
@@ -194,6 +195,55 @@ bool CopyDepth(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11ShaderR
     return true;
 }
 
+// The state every pass shares.
+void BeginPasses(ID3D11DeviceContext* context, const PostFxD3D11& fx) {
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(fx.vertexShader.Get(), nullptr, 0);
+    context->RSSetState(fx.rasterizer.Get());
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(fx.depthStencil.Get(), 0);
+    ID3D11SamplerState* samplers[2] = { fx.samplers[0].Get(), fx.samplers[1].Get() };
+    context->PSSetSamplers(0, 2, samplers);
+    // Slot 3: the game's own shaders use 0 to 2.
+    context->PSSetConstantBuffers(3, 1, fx.params.GetAddressOf());
+}
+
+// One full-screen pass into `target`, reading from `views`.
+bool DrawPass(ID3D11Device* device, ID3D11DeviceContext* context, pD3DCompile compile, PostFxD3D11& fx,
+              const PostFxPass& pass, ID3D11RenderTargetView* target,
+              ID3D11ShaderResourceView* const (&views)[POSTFX_TEX_COUNT], const float (&params)[kPostFxParams][4]) {
+    ComPtr<ID3D11PixelShader>& shader = fx.pixelShaders[pass.type];
+    if (!shader) {
+        ComPtr<ID3DBlob> blob;
+        if (!CompileShader(compile, "PSMain", "ps_4_0", pass.type, blob) ||
+            FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr,
+                                             shader.GetAddressOf()))) {
+            return false;
+        }
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(fx.params.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    memcpy(mapped.pData, params, sizeof(params));
+    context->Unmap(fx.params.Get(), 0);
+
+    // A texture can't be read and drawn to at once, so let go of the last pass's inputs first.
+    ID3D11ShaderResourceView* inputs[kPostFxInputs] = {};
+    context->PSSetShaderResources(0, kPostFxInputs, inputs);
+    context->OMSetRenderTargets(1, &target, nullptr);
+    for (int i = 0; i < kPostFxInputs; i++) {
+        inputs[i] = views[pass.inputs[i]];
+    }
+    context->PSSetShaderResources(0, kPostFxInputs, inputs);
+    const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (float)pass.width, (float)pass.height, 0.0f, 1.0f };
+    context->RSSetViewports(1, &viewport);
+    context->PSSetShader(shader.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    return true;
+}
+
 } // namespace
 
 void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
@@ -262,25 +312,14 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
     }
     views[POSTFX_SOURCE] = source.resource_view.Get();
     views[POSTFX_HUD_SNAPSHOT] = snapshotOf(s.hudSnapshotFb);
-    views[POSTFX_SKY_SNAPSHOT] = s.modernSky ? snapshotOf(s.skySnapshotFb) : nullptr;
+    views[POSTFX_SKY_SNAPSHOT] = PostFxWantsSky(s) ? snapshotOf(s.skySnapshotFb) : nullptr;
     views[POSTFX_DEPTH] = hasDepth ? fx.depthView.Get() : nullptr;
 
     D3D11_VIEWPORT previousViewport = {};
     UINT viewportCount = 1;
     mContext->RSGetViewports(&viewportCount, &previousViewport);
 
-    mContext->IASetInputLayout(nullptr);
-    mContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    mContext->VSSetShader(fx.vertexShader.Get(), nullptr, 0);
-    mContext->RSSetState(fx.rasterizer.Get());
-    mContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-    mContext->OMSetDepthStencilState(fx.depthStencil.Get(), 0);
-    ID3D11SamplerState* samplers[2] = { fx.samplers[0].Get(), fx.samplers[1].Get() };
-    mContext->PSSetSamplers(0, 2, samplers);
-    // Slot 3: the game's own shaders use 0 to 2.
-    mContext->PSSetConstantBuffers(3, 1, fx.params.GetAddressOf());
-
-    ID3D11ShaderResourceView* const noInputs[kPostFxInputs] = {};
+    BeginPasses(mContext.Get(), fx);
     bool ok = true;
     const PostFxFrame frame = { w,
                                 h,
@@ -289,48 +328,30 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
                                 views[POSTFX_SKY_SNAPSHOT] != nullptr,
                                 hasDepth };
     RunPostFxPasses(s, frame, [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
-        if (!ok) {
-            return;
-        }
-        ComPtr<ID3D11PixelShader>& shader = fx.pixelShaders[pass.type];
-        if (!shader) {
-            ComPtr<ID3DBlob> blob;
-            if (!CompileShader(mD3dCompile, "PSMain", "ps_4_0", pass.type, blob) ||
-                FAILED(mDevice->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr,
-                                                  shader.GetAddressOf()))) {
-                ok = false;
-                return;
-            }
-        }
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        if (FAILED(mContext->Map(fx.params.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            ok = false;
-            return;
-        }
-        memcpy(mapped.pData, params, sizeof(params));
-        mContext->Unmap(fx.params.Get(), 0);
-
-        // A texture can't be read and drawn to at once, so let go of the last pass's inputs first.
-        mContext->PSSetShaderResources(0, kPostFxInputs, noInputs);
-        mContext->OMSetRenderTargets(1, fx.targets[pass.target].target.GetAddressOf(), nullptr);
-        ID3D11ShaderResourceView* inputs[kPostFxInputs];
-        for (int i = 0; i < kPostFxInputs; i++) {
-            inputs[i] = views[pass.inputs[i]];
-        }
-        mContext->PSSetShaderResources(0, kPostFxInputs, inputs);
-        const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (float)pass.width, (float)pass.height, 0.0f, 1.0f };
-        mContext->RSSetViewports(1, &viewport);
-        mContext->PSSetShader(shader.Get(), nullptr, 0);
-        mContext->Draw(3, 0);
+        ok = ok && DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, fx.targets[pass.target].target.Get(),
+                            views, params);
     });
 
-    // Back to what the game's renderer had, and have it set again whatever it remembers as set.
+    RestoreGameState(viewportCount > 0 ? &previousViewport : nullptr);
+
+    if (!ok) {
+        return giveUp();
+    }
+    if (s.menuBlur) {
+        GetPostFxSettings().menuBackdrop = (uintptr_t)views[POSTFX_MENU_SMOOTH];
+    }
+    return effects ? (void*)views[POSTFX_OUT] : GetFramebufferTextureId(fbId);
+}
+
+// Back to what the game's renderer had, and have it set again whatever it remembers as set.
+void GfxRenderingAPIDX11::RestoreGameState(const D3D11_VIEWPORT* viewport) {
+    ID3D11ShaderResourceView* const noInputs[kPostFxInputs] = {};
     mContext->PSSetShaderResources(0, kPostFxInputs, noInputs);
     const FramebufferDX11& current = mFrameBuffers[mCurrentFramebuffer];
     mContext->OMSetRenderTargets(1, current.render_target_view.GetAddressOf(),
                                  current.has_depth_buffer ? current.depth_stencil_view.Get() : nullptr);
-    if (viewportCount > 0) {
-        mContext->RSSetViewports(1, &previousViewport);
+    if (viewport != nullptr) {
+        mContext->RSSetViewports(1, viewport);
     }
     mContext->RSSetState(mRasterizerState.Get());
     mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
@@ -341,14 +362,40 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
         mLastResourceViews[i] = nullptr;
         mLastSamplerStates[i] = nullptr;
     }
+}
 
-    if (!ok) {
-        return giveUp();
+void GfxRenderingAPIDX11::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
+    const FramebufferDX11& fb = mFrameBuffers[fbId];
+    const TextureData& target = mTextures[fb.texture_id];
+    if (!mPostFx) {
+        mPostFx = std::make_shared<PostFxD3D11>();
     }
-    if (s.menuBlur) {
-        GetPostFxSettings().menuBackdrop = (uintptr_t)views[POSTFX_MENU_SMOOTH];
+    PostFxD3D11& fx = *mPostFx;
+    if (!fb.render_target_view || target.width == 0 || target.height == 0 || fx.failed) {
+        return;
     }
-    return effects ? (void*)views[POSTFX_OUT] : GetFramebufferTextureId(fbId);
+    if (!fx.initialized) {
+        fx.initialized = true;
+        if (!InitEffects(mDevice.Get(), mD3dCompile, fx)) {
+            fx.failed = true;
+            SPDLOG_ERROR("[effects] screen effects disabled: setup failed");
+            return;
+        }
+    }
+    D3D11_VIEWPORT previousViewport = {};
+    UINT viewportCount = 1;
+    mContext->RSGetViewports(&viewportCount, &previousViewport);
+
+    const PostFxPass pass = { POSTFX_PASS_SKY, POSTFX_OUT, (int)target.width, (int)target.height, {} };
+    ID3D11ShaderResourceView* const views[POSTFX_TEX_COUNT] = {};
+    float params[kPostFxParams][4] = {};
+    FillSkyParams(s, pass.width, pass.height, params);
+    BeginPasses(mContext.Get(), fx);
+    if (!DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, fb.render_target_view.Get(), views, params)) {
+        fx.failed = true;
+        SPDLOG_ERROR("[effects] screen effects disabled: the sky could not be drawn");
+    }
+    RestoreGameState(viewportCount > 0 ? &previousViewport : nullptr);
 }
 
 } // namespace Fast

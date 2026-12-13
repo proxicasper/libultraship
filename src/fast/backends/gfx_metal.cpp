@@ -1171,7 +1171,15 @@ void GfxRenderingAPIMetal::CopyFramebuffer(int fb_dst_id, int fb_src_id, int src
                                   target_origin);
     blit_encoder->endEncoding();
 
-    // Track the original load action and set the next load actions to Load to leverage the blit results
+    ResumeEncoder(fb_src_id);
+}
+
+// Starts a new encoder on a framebuffer whose last one was ended for a copy or a pass elsewhere, and
+// carries on drawing where it was left.
+void GfxRenderingAPIMetal::ResumeEncoder(int fb_id) {
+    FramebufferMetal& source_framebuffer = mFramebuffers[fb_id];
+
+    // Track the original load action and set the next load actions to Load to keep what is drawn
     MTL::RenderPassColorAttachmentDescriptor* srcColorAttachment =
         source_framebuffer.mRenderPassDescriptor->colorAttachments()->object(0);
     MTL::LoadAction origLoadAction = srcColorAttachment->loadAction();
@@ -1189,7 +1197,7 @@ void GfxRenderingAPIMetal::CopyFramebuffer(int fb_dst_id, int fb_src_id, int src
     source_framebuffer.mCommandEncoder =
         source_framebuffer.mCommandBuffer->renderCommandEncoder(source_framebuffer.mRenderPassDescriptor);
 
-    std::string fbce_label = fmt::format("FrameBuffer {} Command Encoder After Copy", fb_src_id);
+    std::string fbce_label = fmt::format("FrameBuffer {} Command Encoder After Copy", fb_id);
     source_framebuffer.mCommandEncoder->setLabel(NS::String::string(fbce_label.c_str(), NS::UTF8StringEncoding));
     source_framebuffer.mCommandEncoder->setDepthClipMode(MTL::DepthClipModeClamp);
     source_framebuffer.mCommandEncoder->setViewport(*source_framebuffer.mViewport);

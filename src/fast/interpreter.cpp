@@ -4871,6 +4871,11 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
         gfx->CaptureSkyCamera();
     }
     gfx->CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
+    if (skyFb >= 0 && (int)C0(11, 11) == skyFb && GetPostFxSettings().modernSky && GetPostFxSettings().haveCamera) {
+        // The modern sky takes the place of the copied one; the game then draws this framebuffer
+        // over its own sky, so whatever it draws next blends with it.
+        gfx->mRapi->DrawSky(skyFb, gfx->mRendersToFb ? gfx->mGameFb : 0, GetPostFxSettings());
+    }
     return false;
 }
 

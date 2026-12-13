@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include "fast/PostFx.h"
 
 // What the Artist Hub screen effects do, shared by every rendering backend: which full-screen
@@ -23,6 +24,8 @@ enum PostFxTex {
     POSTFX_QUARTER1,
     POSTFX_AO0,
     POSTFX_AO1,
+    POSTFX_SUN0, // godlight
+    POSTFX_SUN1,
     POSTFX_OUT, // the frame with the effects on it
     POSTFX_MENU_HALF,
     POSTFX_MENU0,
@@ -38,13 +41,16 @@ enum PostFxPassType {
     POSTFX_PASS_DOWNSAMPLE,
     POSTFX_PASS_AO,
     POSTFX_PASS_AO_BLUR,
+    POSTFX_PASS_SUN_MASK,
+    POSTFX_PASS_SUN_RAYS,
+    POSTFX_PASS_SKY, // the modern sky, drawn while the game draws its own (see DrawSky)
     POSTFX_PASS_COMPOSITE,
     POSTFX_PASS_COUNT,
 };
 
 // Shader inputs: 0 input, 1 half-size bloom, 2 quarter-size bloom, 3 HUD snapshot, 4 depth, 5 AO,
-// 6 sky snapshot (the frame right after the skybox was drawn).
-constexpr int kPostFxInputs = 7;
+// 6 sky snapshot (the frame right after the skybox was drawn), 7 godlight.
+constexpr int kPostFxInputs = 8;
 
 // Shader parameters, packed so the same layout serves every backend:
 //  P[0] texel.xy, blur direction.xy
@@ -67,7 +73,9 @@ constexpr int kPostFxInputs = 7;
 //  P[17] sun direction, sun visible
 //  P[18..19] colour mixer hue, P[20..21] saturation, P[22..23] luminance (8 bands each:
 //            red, orange, yellow, green, aqua, blue, purple, magenta)
-constexpr int kPostFxParams = 24;
+//  P[24] sun position on screen (uv, can be outside it), godlight strength, beam length (screen heights)
+//  P[25] screen width / height, how much of the beam length this pass covers
+constexpr int kPostFxParams = 26;
 
 struct PostFxPass {
     PostFxPassType type;
@@ -86,7 +94,31 @@ struct PostFxFrame {
 };
 
 inline bool PostFxWantsDepth(const PostFxSettings& s) {
-    return s.ambientOcclusion || s.haze || (s.modernSky && s.skyAmount > 0.0f);
+    return s.ambientOcclusion || s.haze || s.godlight;
+}
+
+inline bool PostFxWantsSky(const PostFxSettings& s) {
+    return s.godlight;
+}
+
+// Where the sun is on screen (uv, (0, 0) the top left corner; it can be outside), and how strong its
+// godlight is: 0 when the camera looks away from it.
+inline float PostFxSunOnScreen(const PostFxSettings& s, float (&uv)[2]) {
+    uv[0] = uv[1] = 0.5f;
+    if (!s.godlight || !s.haveCamera) {
+        return 0.0f;
+    }
+    auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const float facing = dot(s.sunDirection, s.camForward);
+    const float right2 = dot(s.camRight, s.camRight), up2 = dot(s.camUp, s.camUp);
+    if (facing < 0.05f || right2 < 1e-8f || up2 < 1e-8f) {
+        return 0.0f;
+    }
+    uv[0] = 0.5f + 0.5f * dot(s.sunDirection, s.camRight) / right2 / facing;
+    uv[1] = 0.5f - 0.5f * dot(s.sunDirection, s.camUp) / up2 / facing;
+    float t = (facing - 0.05f) / 0.35f;
+    t = t > 1.0f ? 1.0f : t;
+    return s.godlightStrength * s.godlightWeather * s.sunVisible * t * t * (3.0f - 2.0f * t);
 }
 
 inline void PostFxTexSize(int tex, int w, int h, int& outW, int& outH) {
@@ -94,6 +126,8 @@ inline void PostFxTexSize(int tex, int w, int h, int& outW, int& outH) {
     switch (tex) {
         case POSTFX_HALF0:
         case POSTFX_HALF1:
+        case POSTFX_SUN0:
+        case POSTFX_SUN1:
         case POSTFX_MENU_HALF:
         case POSTFX_MENU_SMOOTH:
             divide = 2;
@@ -162,6 +196,12 @@ inline void FillPostFxParams(const PostFxSettings& s, const PostFxFrame& f, floa
     P[13][3] = s.cloudCover;
     P[16][3] = s.starsVisible;
     P[17][3] = s.sunVisible;
+    float sunUv[2];
+    P[24][2] = f.hasSkySnapshot ? PostFxSunOnScreen(s, sunUv) : 0.0f;
+    P[24][0] = sunUv[0];
+    P[24][1] = sunUv[1];
+    P[24][3] = s.godlightLength;
+    P[25][0] = (float)f.width / (float)f.height;
     for (int i = 0; i < 8; i++) {
         P[18 + i / 4][i % 4] = s.mixHue[i];
         P[20 + i / 4][i % 4] = s.mixSaturation[i];
@@ -169,7 +209,14 @@ inline void FillPostFxParams(const PostFxSettings& s, const PostFxFrame& f, floa
     }
 }
 
-// Calls draw(const PostFxPass&, const float (&P)[24][4]) for every pass of this frame, in order.
+// The parameters of the pass that draws the sky, into a texture of w by h.
+inline void FillSkyParams(const PostFxSettings& s, int w, int h, float (&P)[kPostFxParams][4]) {
+    const PostFxFrame frame = { w, h, true, false, false, false };
+    FillPostFxParams(s, frame, P);
+    P[1][3] = (float)POSTFX_PASS_SKY;
+}
+
+// Calls draw(const PostFxPass&, const float (&P)[kPostFxParams][4]) for every pass of this frame, in order.
 // Afterwards the frame to show is POSTFX_OUT when f.effects is set (POSTFX_SOURCE otherwise), and
 // the menu background is in POSTFX_MENU_SMOOTH when s.menuBlur is set.
 template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const PostFxFrame& f, Draw&& draw) {
@@ -221,10 +268,26 @@ template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const Pos
                 { POSTFX_AO1, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth });
             P[6][3] = 1.0f;
         }
+        const PostFxTex sky = f.hasSkySnapshot ? POSTFX_SKY_SNAPSHOT : POSTFX_NONE;
+        const bool godlight = P[24][2] > 0.001f;
+        if (godlight) {
+            // Where the sky is open, then smeared away from the sun in ever finer steps.
+            const PostFxTex world = f.hasHudSnapshot ? POSTFX_HUD_SNAPSHOT : POSTFX_SOURCE;
+            run(POSTFX_PASS_SUN_MASK, POSTFX_SUN0, world, 0, 0,
+                { world, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth, POSTFX_NONE, sky });
+            P[25][1] = 1.0f;
+            simple(POSTFX_PASS_SUN_RAYS, POSTFX_SUN1, POSTFX_SUN0, 0, 0);
+            P[25][1] = 1.0f / 8.0f;
+            simple(POSTFX_PASS_SUN_RAYS, POSTFX_SUN0, POSTFX_SUN1, 0, 0);
+            P[25][1] = 1.0f / 64.0f;
+            simple(POSTFX_PASS_SUN_RAYS, POSTFX_SUN1, POSTFX_SUN0, 0, 0);
+        } else {
+            P[24][2] = 0.0f;
+        }
         run(POSTFX_PASS_COMPOSITE, POSTFX_OUT, POSTFX_SOURCE, 0, 0,
             { POSTFX_SOURCE, s.bloom ? POSTFX_HALF0 : POSTFX_NONE, s.bloom ? POSTFX_QUARTER0 : POSTFX_NONE,
               f.hasHudSnapshot ? POSTFX_HUD_SNAPSHOT : POSTFX_NONE, depth, ao ? POSTFX_AO0 : POSTFX_NONE,
-              f.hasSkySnapshot ? POSTFX_SKY_SNAPSHOT : POSTFX_NONE });
+              sky, godlight ? POSTFX_SUN1 : POSTFX_NONE });
     }
 
     // Menu background: the shown frame blurred at a quarter of its size, then smoothed back up

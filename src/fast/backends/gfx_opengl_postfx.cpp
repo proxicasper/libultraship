@@ -31,7 +31,7 @@ void main() {
 const char* kPostFxFsHead = POSTFX_GLSL_VERSION R"GLSL(
 in vec2 vUv;
 out vec4 oColor;
-uniform vec4 P[24];
+uniform vec4 P[26];
 uniform sampler2D uTex0;
 uniform sampler2D uTex1;
 uniform sampler2D uTex2;
@@ -39,6 +39,7 @@ uniform sampler2D uTex3;
 uniform sampler2D uTex4;
 uniform sampler2D uTex5;
 uniform sampler2D uTex6;
+uniform sampler2D uTex7;
 #define float2 vec2
 #define float3 vec3
 #define float4 vec4
@@ -109,8 +110,8 @@ bool InitEffects() {
     }
     sFx.locP = glGetUniformLocation(sFx.program, "P");
     glUseProgram(sFx.program);
-    const char* names[7] = { "uTex0", "uTex1", "uTex2", "uTex3", "uTex4", "uTex5", "uTex6" };
-    for (int i = 0; i < 7; i++) {
+    const char* names[kPostFxInputs] = { "uTex0", "uTex1", "uTex2", "uTex3", "uTex4", "uTex5", "uTex6", "uTex7" };
+    for (int i = 0; i < kPostFxInputs; i++) {
         glUniform1i(glGetUniformLocation(sFx.program, names[i]), i);
     }
     glGenVertexArrays(1, &sFx.vao);
@@ -129,6 +130,70 @@ void MakeTexture(GLuint& tex, int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
+
+// Sets everything up on first use. False when the effects can't run here.
+bool Ready() {
+    if (!sFx.initialized) {
+        sFx.initialized = true;
+        sFx.failed = !InitEffects();
+        if (sFx.failed) {
+            fprintf(stderr, "[effects] screen effects disabled: setup failed\n");
+        }
+    }
+    return !sFx.failed;
+}
+
+// Keeps the state the game's renderer relies on, and puts it back at the end of the scope. In
+// between, everything that would get in the way of a full-screen pass is off.
+class SavedState {
+  public:
+    SavedState() {
+        glGetIntegerv(GL_CURRENT_PROGRAM, &mProgram);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &mVao);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &mDrawFbo);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &mReadFbo);
+        glGetIntegerv(GL_VIEWPORT, mViewport);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &mActive);
+        for (int i = 0; i < kPostFxInputs; i++) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &mTextures[i]);
+        }
+        glGetBooleanv(GL_COLOR_WRITEMASK, mMask);
+        for (int i = 0; i < 5; i++) {
+            mCaps[i] = glIsEnabled(kCaps[i]);
+            glDisable(kCaps[i]);
+        }
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+    ~SavedState() {
+        for (int i = 0; i < kPostFxInputs; i++) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(GL_TEXTURE_2D, (GLuint)mTextures[i]);
+        }
+        glActiveTexture((GLenum)mActive);
+        glColorMask(mMask[0], mMask[1], mMask[2], mMask[3]);
+        for (int i = 0; i < 5; i++) {
+            if (mCaps[i]) {
+                glEnable(kCaps[i]);
+            }
+        }
+        glViewport(mViewport[0], mViewport[1], mViewport[2], mViewport[3]);
+        glBindVertexArray((GLuint)mVao);
+        glUseProgram((GLuint)mProgram);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)mDrawFbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)mReadFbo);
+    }
+    SavedState(const SavedState&) = delete;
+    SavedState& operator=(const SavedState&) = delete;
+
+  private:
+    static constexpr GLenum kCaps[5] = { GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_BLEND, GL_CULL_FACE, GL_STENCIL_TEST };
+    GLint mProgram = 0, mVao = 0, mDrawFbo = 0, mReadFbo = 0, mActive = 0;
+    GLint mViewport[4] = {};
+    GLint mTextures[kPostFxInputs] = {};
+    GLboolean mMask[4] = {};
+    GLboolean mCaps[5] = {};
+};
 
 // One full-screen pass. `textures` holds every texture the passes can name, 0 for those there are none of.
 void DrawPass(const PostFxPass& pass, const GLuint (&textures)[POSTFX_TEX_COUNT],
@@ -154,13 +219,8 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     if (fb.clrbuf == 0 || w < 16 || h < 16 || sFx.failed || (!effects && !s.menuBlur)) {
         return GetFramebufferTextureId(fbId);
     }
-    if (!sFx.initialized) {
-        sFx.initialized = true;
-        if (!InitEffects()) {
-            sFx.failed = true;
-            fprintf(stderr, "[effects] screen effects disabled: setup failed\n");
-            return GetFramebufferTextureId(fbId);
-        }
+    if (!Ready()) {
+        return GetFramebufferTextureId(fbId);
     }
 
     auto snapshotOf = [&](int id) -> GLuint {
@@ -171,31 +231,9 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
         return snap.width == fb.width && snap.height == fb.height ? snap.clrbuf : 0;
     };
     const GLuint snapshot = snapshotOf(s.hudSnapshotFb);
-    const GLuint sky = s.modernSky ? snapshotOf(s.skySnapshotFb) : 0;
+    const GLuint sky = PostFxWantsSky(s) ? snapshotOf(s.skySnapshotFb) : 0;
 
-    // Save the state the game's renderer relies on.
-    GLint prevProgram = 0, prevVao = 0, prevDrawFbo = 0, prevReadFbo = 0, prevActive = 0;
-    GLint prevViewport[4] = { 0, 0, 0, 0 };
-    GLint prevTex[7] = { 0, 0, 0, 0, 0, 0, 0 };
-    GLboolean prevMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
-    glGetIntegerv(GL_VIEWPORT, prevViewport);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
-    for (int i = 0; i < 7; i++) {
-        glActiveTexture(GL_TEXTURE0 + i);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex[i]);
-    }
-    glGetBooleanv(GL_COLOR_WRITEMASK, prevMask);
-    const GLenum caps[5] = { GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_BLEND, GL_CULL_FACE, GL_STENCIL_TEST };
-    GLboolean prevCaps[5];
-    for (int i = 0; i < 5; i++) {
-        prevCaps[i] = glIsEnabled(caps[i]);
-        glDisable(caps[i]);
-    }
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    const SavedState saved;
 
     if (sFx.width != w || sFx.height != h) {
         for (int i = kPostFxFirstTarget; i < POSTFX_TEX_COUNT; i++) {
@@ -258,27 +296,23 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     if (s.menuBlur) {
         GetPostFxSettings().menuBackdrop = (uintptr_t)sFx.targets[POSTFX_MENU_SMOOTH];
     }
-
-    // Restore the game's renderer state.
-    for (int i = 0; i < 7; i++) {
-        glActiveTexture(GL_TEXTURE0 + i);
-        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex[i]);
-    }
-    glActiveTexture((GLenum)prevActive);
-    glColorMask(prevMask[0], prevMask[1], prevMask[2], prevMask[3]);
-    for (int i = 0; i < 5; i++) {
-        if (prevCaps[i]) {
-            glEnable(caps[i]);
-        } else {
-            glDisable(caps[i]);
-        }
-    }
-    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-    glBindVertexArray((GLuint)prevVao);
-    glUseProgram((GLuint)prevProgram);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
     return effects ? (void*)(uintptr_t)sFx.targets[POSTFX_OUT] : GetFramebufferTextureId(fbId);
+}
+
+void GfxRenderingAPIOGL::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    if (fb.clrbuf == 0 || !Ready()) {
+        return;
+    }
+    const SavedState saved;
+    const PostFxPass pass = { POSTFX_PASS_SKY, POSTFX_OUT, (int)fb.width, (int)fb.height, {} };
+    GLuint textures[POSTFX_TEX_COUNT] = {};
+    textures[POSTFX_OUT] = fb.clrbuf;
+    float params[kPostFxParams][4] = {};
+    FillSkyParams(s, pass.width, pass.height, params);
+    glUseProgram(sFx.program);
+    glBindVertexArray(sFx.vao);
+    DrawPass(pass, textures, params);
 }
 
 } // namespace Fast

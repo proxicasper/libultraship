@@ -4,8 +4,8 @@
 // the part that GLSL, HLSL and Metal's language have in common; each backend puts a short prelude in
 // front that defines the differences:
 //   float2..4, lerp, frac, atan2, saturate   as in HLSL
-//   P                    the parameters (float4[24], listed in postfx_passes.h)
-//   TEX(uTexN, uv)       texture N (0 to 3, 5, 6) at uv, linear filtering, edges clamped
+//   P                    the parameters (float4[26], listed in postfx_passes.h)
+//   TEX(uTexN, uv)       texture N (0 to 3, 5 to 7) at uv, linear filtering, edges clamped
 //   DEPTH(uv)            the depth (texture 4) at uv as a float, no filtering
 //   PASS                 the pass to run (PostFxPassType)
 //   FX_LOOP, FX_BRANCH   hints in front of a loop or an if; may be empty
@@ -138,6 +138,19 @@ float starLayer(float3 d, float cells, float density, float radius) {
     return light;
 }
 
+// How thick the clouds are in a direction, 0..1. They drift with time.
+float2 cloudPlace(float3 d) {
+    return d.xz / (d.y + 0.08) * 1.2 + float2(0.020, 0.008) * P[12].w;
+}
+
+float cloudDensity(float3 d) {
+    float cover = P[13].w;
+    if (cover <= 0.001 || d.y <= 0.0) {
+        return 0.0;
+    }
+    return smoothstep(1.0 - cover, 1.25 - cover, fbm(cloudPlace(d))) * smoothstep(0.0, 0.12, d.y);
+}
+
 float3 drawSky(float3 d) {
     float e = saturate(d.y);
     float3 col = lerp(P[12].rgb, P[11].rgb, pow(e, 0.6));
@@ -175,12 +188,9 @@ float3 drawSky(float3 d) {
         // The diffuse light that comes through cloud: a soft patch without the rays.
         sunGlow = (0.9 * exp(-ang / 0.12) + 0.35 * exp(-ang / 0.30)) * sunVis;
     }
-    float cover = P[13].w;
-    if (cover > 0.001 && d.y > 0.0) {
-        float2 q = d.xz / (d.y + 0.08) * 1.2 + float2(0.020, 0.008) * P[12].w;
-        float n = fbm(q);
-        float dens = smoothstep(1.0 - cover, 1.25 - cover, n) * smoothstep(0.0, 0.12, d.y);
-        float shade = 0.80 + 0.20 * smoothstep(0.35, 0.85, fbm(q * 1.7 + 3.1));
+    float dens = cloudDensity(d);
+    if (dens > 0.0) {
+        float shade = 0.80 + 0.20 * smoothstep(0.35, 0.85, fbm(cloudPlace(d) * 1.7 + 3.1));
         float3 cloud = P[16].rgb * shade;
         // Clouds in front of the sun light up: its glow shows through as a bright patch and the
         // disk stays faintly visible, dimmer the thicker the cloud.
@@ -309,6 +319,38 @@ float3 adjust(float3 c, float hud) {
 )FX";
 
 inline const char* const kPostFxShaderMain = R"FX(
+// How much of the sky still shows at uv, where the picture is now `src`, compared with the frame taken right
+// after the sky was drawn. Glare, smoke and stars in front of it let light through; strong darkening is a
+// solid object without depth (leaves).
+float skyShows(float2 uv, float3 src) {
+    float3 delta = src - TEX(uTex6, uv).rgb;
+    float darken = max(max(-delta.r, -delta.g), -delta.b);
+    if (P[7].x > 0.5) {
+        return DEPTH(uv) >= 0.9999 ? 1.0 - smoothstep(0.12, 0.35, darken) : 0.0;
+    }
+    // Without depth (MSAA) anything darker than the sky counts as solid.
+    return 1.0 - smoothstep(0.012, 0.06, darken);
+}
+
+// Godlight on one pixel: the smeared open sky, in the colour of the sun, strongest around it.
+// Distant things get more of it, since there is more lit air in front of them.
+float3 godlight(float2 uv, float2 fragCoord) {
+    float3 sd = normalize(P[17].xyz);
+    float ang = acos(clamp(dot(viewDirection(uv), sd), -1.0, 1.0));
+    float light = TEX(uTex7, uv).r;
+    float reach = P[24].w / 0.6;
+    light = light * sqrt(light) * (1.70 * exp(-ang / (0.35 * reach)) + 1.50 * exp(-ang / reach));
+    if (P[7].x > 0.5) {
+        float d = DEPTH(uv);
+        light *= d < 0.9999 ? 0.45 + 0.55 * (1.0 - exp(-linearDepth(d) / 900.0)) : 0.30;
+    }
+    float low = 1.0 - smoothstep(0.10, 0.85, sd.y);
+    float3 colour = lerp(float3(1.00, 0.95, 0.82), float3(1.00, 0.70, 0.36), low);
+    // A little noise, so the long soft fades show no steps.
+    float noise = frac(52.9829189 * frac(dot(fragCoord, float2(0.06711056, 0.00583715)))) - 0.5;
+    return saturate(colour * (light * P[24].z) + noise / 255.0);
+}
+
 // vUv runs from (0, 0) at the first row of the texture (the top of the screen); fragCoord is in pixels.
 float4 postFxMain(float2 vUv, float2 fragCoord) {
     if (PASS == 0) {
@@ -352,12 +394,41 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
         float ao = sumV / max(sumW, 0.0001);
         return float4(ao, ao, ao, 1.0);
     }
-    // 5: composite
+    if (PASS == 5) {
+        // 5: godlight, where the sky is open (clouds of the modern sky let half the light through)
+        float open = skyShows(vUv, TEX(uTex0, vUv).rgb);
+        float3 view = viewDirection(vUv);
+        FX_BRANCH if (open > 0.0 && P[7].w > 0.0) {
+            open *= 1.0 - 0.5 * cloudDensity(view);
+        }
+        // Mostly the sky around the sun, so the gaps next to it throw distinct beams.
+        float ang = acos(clamp(dot(view, normalize(P[17].xyz)), -1.0, 1.0));
+        open *= 0.25 + 0.75 * exp(-ang * ang / 0.12);
+        return float4(open, open, open, 1.0);
+    }
+    if (PASS == 6) {
+        // 6: godlight, smeared away from the sun: the average of 8 steps toward it
+        float2 toSun = P[24].xy - vUv;
+        float dist = length(toSun * float2(P[25].x, 1.0));
+        float2 stepUv = toSun * (min(1.0, P[24].w / max(dist, 0.0001)) * P[25].y / 8.0);
+        float sum = 0.0;
+        for (int i = 0; i < 8; i++) {
+            sum += TEX(uTex0, vUv + stepUv * float(i)).r;
+        }
+        sum /= 8.0;
+        return float4(sum, sum, sum, 1.0);
+    }
+    if (PASS == 7) {
+        // 7: the modern sky
+        return float4(saturate(drawSky(viewDirection(vUv))), 1.0);
+    }
+    // 8: composite
     float3 src = TEX(uTex0, vUv).rgb;
     float hud = 0.0;
     if (P[6].z > 0.5) {
         float3 d = abs(src - TEX(uTex3, vUv).rgb);
-        hud = step(0.012, max(d.r, max(d.g, d.b)));
+        // Soft, so the faint edges and shadows of the HUD don't keep a dark rim of unlit world.
+        hud = smoothstep(0.004, 0.12, max(d.r, max(d.g, d.b)));
     }
     float keep = 1.0 - hud;
     float radius = P[1].z;
@@ -365,26 +436,6 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
                 + TEX(uTex2, vUv).rgb * (0.9 * radius)) * P[1].x;
     bloom = min(bloom, float3(1.0, 1.0, 1.0)) * keep;
     float3 c = 1.0 - (1.0 - src) * (1.0 - bloom);
-    // Sky: where the skybox still shows (compared with the frame taken right after it was
-    // drawn) and, when depth is available, nothing solid was drawn. What the game drew over
-    // the sky without depth (sun glare, stars, smoke, a water surface) is carried over as its
-    // difference from the old sky; strong darkening is a solid object (leaves) and is kept.
-    if (P[7].z > 0.5 && P[7].w > 0.0) {
-        float3 sky = TEX(uTex6, vUv).rgb;
-        float3 delta = src - sky;
-        float w;
-        if (P[7].x > 0.5) {
-            float darken = max(max(-delta.r, -delta.g), -delta.b);
-            w = DEPTH(vUv) >= 0.9999 ? 1.0 - smoothstep(0.12, 0.35, darken) : 0.0;
-        } else {
-            w = max(abs(delta.r), max(abs(delta.g), abs(delta.b))) < 0.012 ? 1.0 : 0.0;
-        }
-        if (w > 0.0) {
-            float3 newSky = saturate(drawSky(viewDirection(vUv)) + delta);
-            newSky = 1.0 - (1.0 - newSky) * (1.0 - bloom);
-            c = lerp(c, newSky, saturate(P[7].w) * keep * w);
-        }
-    }
     if (P[6].w > 0.5) {
         float ao = TEX(uTex5, vUv).r * 0.5;
         c *= 1.0 - clamp(ao * P[2].x, 0.0, 0.85) * keep;
@@ -397,6 +448,9 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
             float3 tint = lerp(float3(0.36, 0.58, 1.00), float3(0.10, 0.12, 0.30), saturate(P[3].w));
             c = lerp(c, lerp(c * float3(0.80, 0.92, 1.22), tint, 0.5), amount);
         }
+    }
+    if (P[24].z > 0.0) {
+        c = 1.0 - (1.0 - saturate(c)) * (1.0 - godlight(vUv, fragCoord) * keep);
     }
     if (P[6].y > 0.5) {
         c = grade(c, vUv, hud);
