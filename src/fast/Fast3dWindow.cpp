@@ -215,6 +215,7 @@ bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordere
     // Setup game framebuffers to match available window space
     mInterpreter->StartFrame();
     // Execute the games gfx commands
+    const double drawnBefore = stats.drawMs;
     {
         FrameTimer timer(stats.drawMs);
         mInterpreter->Run(commands, mtxReplacements);
@@ -225,8 +226,21 @@ bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordere
         gui->EndDraw();
     }
     // Finalize swap buffers
-    FrameTimer timer(stats.waitMs);
-    mInterpreter->EndFrame();
+    {
+        FrameTimer timer(stats.waitMs);
+        mInterpreter->EndFrame();
+    }
+    static auto sLast = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const double gap = std::chrono::duration<double, std::milli>(now - sLast).count();
+    sLast = now;
+    if (gap > 1.6 * 1000.0 / std::max(GetTargetFps(), 1)) {
+        stats.late++;
+    }
+    if (gap > stats.longest) {
+        stats.longest = gap;
+        stats.longestDraw = stats.drawMs - drawnBefore;
+    }
 
     return true;
 }
