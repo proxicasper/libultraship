@@ -1,5 +1,6 @@
 #if defined(ENABLE_OPENGL) || defined(__APPLE__)
 
+#include <algorithm>
 #include <stdio.h>
 
 #include "fast/Fast3dWindow.h"
@@ -698,7 +699,12 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
     uint64_t t = qpc_to_100ns(SDL_GetPerformanceCounter());
 
     const int64_t next = previous_time + 10 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR;
-    int64_t left = next - t;
+    // With vsync the screen sets the pace. Let a picture be ready a little early, so one that takes longer (the first
+    // after each game step) still makes its refresh instead of holding everything up for one.
+    const int64_t ahead =
+        mVsyncEnabled ? std::min<int64_t>(15 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR, 100000) : 0;
+    const int64_t wake = next - ahead;
+    int64_t left = wake - t;
 #ifdef _WIN32
     // We want to exit a bit early, so we can busy-wait the rest to never miss the deadline
     left -= 15000UL;
@@ -723,12 +729,12 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
 
     t = qpc_to_100ns(SDL_GetPerformanceCounter());
 #ifdef _WIN32
-    while (t < next) {
+    while (t < (uint64_t)wake) {
         YieldProcessor(); // TODO: Find a way for other compilers, OSes and architectures
         t = qpc_to_100ns(SDL_GetPerformanceCounter());
     }
 #endif
-    if (left > 0 && t - next < 10000) {
+    if (t < (uint64_t)next || (left > 0 && t - next < 10000)) {
         // In case it takes some time for the application to wake up after sleep,
         // or inaccurate mTimer,
         // don't let that slow down the framerate.

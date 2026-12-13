@@ -564,6 +564,14 @@ class Interpreter {
     GfxTextureCache mTextureCache{};
     std::unordered_map<const void*, std::shared_ptr<Ship::IResource>> mResolvedResourceCache;
     std::unordered_map<std::string, std::shared_ptr<Fast::Texture>> mTextureMapResources;
+    // What the normal, material and emission maps now in place were looked up for.
+    struct BoundMaps {
+        const void* texture = nullptr;
+        uint32_t cms = 0;
+        uint32_t cmt = 0;
+        bool materials = false;
+        bool operator==(const BoundMaps&) const = default;
+    } mBoundMaps;
     bool mResolvedResourceCacheEnabled = false;
     std::map<ColorCombinerKey, ColorCombiner> mColorCombinerPool; // color_combiner_pool;
     std::map<ColorCombinerKey, ColorCombiner>::iterator mPrevCombiner = mColorCombinerPool.end();

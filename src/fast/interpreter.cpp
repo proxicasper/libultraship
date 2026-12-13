@@ -504,6 +504,7 @@ void Interpreter::TextureCacheClear() {
     mTextureCache.lru.clear();
     mResolvedResourceCache.clear();
     mTextureMapResources.clear();
+    mBoundMaps = {};
     // Pre-allocate buckets so the map never rehashes during normal operation.
     // Rehashing invalidates all iterators, including those stored in LRU entries.
     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
@@ -1529,6 +1530,10 @@ void Interpreter::ImportTextureMap(int slot, const char* suffix, const uint8_t* 
     auto cachedTexture = mTextureCache.map.find(key);
     TextureCacheNode* currentTexture = mRenderingState.mTextures[slot];
     const bool isCurrentTexture = cachedTexture != mTextureCache.map.end() && currentTexture == &*cachedTexture;
+    // How a single colour repeats makes no difference, so the stand-ins keep one setting and don't split draws.
+    if (imageData == flat) {
+        cms = cmt = G_TX_WRAP;
+    }
     const bool samplerChanged = isCurrentTexture &&
                                 (!currentTexture->second.linear_filter || currentTexture->second.cms != cms ||
                                  currentTexture->second.cmt != cmt);
@@ -2568,12 +2573,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         static const uint8_t flatNormal[] = { 128, 128, 255, 255 };
         // Occlusion, roughness, metal. This one leaves a surface as the game drew it.
         static const uint8_t flatMaterial[] = { 255, 255, 0, 255 };
-        ImportTextureMap(SHADER_NORMAL_TEXTURE, "_nrm", flatNormal, normalTile, tile.cms, tile.cmt, true);
-        ImportTextureMap(SHADER_MATERIAL_TEXTURE, "_orm", flatMaterial, normalTile, tile.cms, tile.cmt,
-                         GetShadingSettings().materials);
         static const uint8_t noEmission[] = { 0, 0, 0, 255 };
-        ImportTextureMap(SHADER_EMISSION_TEXTURE, "_glow", noEmission, normalTile, tile.cms, tile.cmt,
-                         GetShadingSettings().materials);
+        const bool materials = GetShadingSettings().materials;
+        const void* texture = mRdp->loaded_texture[tile.tmem_index].raw_tex_metadata.resource.get();
+        const BoundMaps maps = { texture, tile.cms, tile.cmt, materials };
+        // Most triangles use the same texture as the one before: their maps are already in place.
+        if (!(maps == mBoundMaps) || mRenderingState.mTextures[SHADER_NORMAL_TEXTURE] == nullptr ||
+            mRenderingState.mTextures[SHADER_MATERIAL_TEXTURE] == nullptr ||
+            mRenderingState.mTextures[SHADER_EMISSION_TEXTURE] == nullptr) {
+            ImportTextureMap(SHADER_NORMAL_TEXTURE, "_nrm", flatNormal, normalTile, tile.cms, tile.cmt, true);
+            ImportTextureMap(SHADER_MATERIAL_TEXTURE, "_orm", flatMaterial, normalTile, tile.cms, tile.cmt, materials);
+            ImportTextureMap(SHADER_EMISSION_TEXTURE, "_glow", noEmission, normalTile, tile.cms, tile.cmt, materials);
+            mBoundMaps = maps;
+        }
     }
 
     struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
