@@ -217,6 +217,7 @@ constexpr int8_t OTR_G_SUNSHADOWS = OPCODE(0x4b);
 #define G_SUNSHADOWS_COLLECT 1         // everything solid casts a shadow
 #define G_SUNSHADOWS_COLLECT_OBJECTS 2 // everything but the scenery (G_EX_SCENERY), for rooms with a ceiling
 #define G_SUNSHADOWS_GRASS 3           // not a shadow: draws the painted grass (fast/Grass.h)
+#define G_SUNSHADOWS_GRASS_GROUND 4    // the same: colours the ground under it, once the scenery is drawn
 
 /*
  * G_SETIMG fmt: set image formats

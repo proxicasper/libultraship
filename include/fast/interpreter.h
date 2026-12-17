@@ -461,11 +461,14 @@ class Interpreter {
     void CollectShadowCasters(bool collect, bool objectsOnly);
     void DrawShadows();
     void DrawGrass(); // Grass.h
+    void DrawGrassGround();
 
     enum class Caster { None, Solid, CutOut };
     Caster CasterKind() const;
     ShadowCasters mCasters;
     bool mCollectCasters = false;
+    GrassFrame mGrassFrame;
+    bool mGrassGround = false; // mGrassFrame is this picture's, and its ground isn't drawn yet
     bool mCasterObjectsOnly = false;
     ColorCombiner* LookupOrCreateColorCombiner(const ColorCombinerKey& key);
     void ShaderCacheClear();

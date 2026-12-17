@@ -107,6 +107,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
     void DrawGrass(const GrassField& field, const GrassFrame& frame) override;
+    void DrawGrassGround(const GrassField& field, const GrassFrame& frame) override;
 #endif
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;

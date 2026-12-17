@@ -60,6 +60,58 @@ bool Usable(const float* values, size_t count) {
     return std::all_of(values, values + count, [](float v) { return std::fabs(v) < 1e6f; });
 }
 
+// What the plant looks like from afar, from a few points on each of its triangles. The tops count for more: they're
+// what shows above the other plants.
+void LookFromAfar(const GrassField& field, GrassPlant& plant) {
+    constexpr float kPoints[7][3] = { { 0.333f, 0.333f, 0.334f }, { 0.6f, 0.2f, 0.2f },   { 0.2f, 0.6f, 0.2f },
+                                      { 0.2f, 0.2f, 0.6f },       { 0.45f, 0.45f, 0.1f }, { 0.45f, 0.1f, 0.45f },
+                                      { 0.1f, 0.45f, 0.45f } };
+    const GrassPicture* picture = plant.picture >= 0 ? &field.pictures[plant.picture] : nullptr;
+    float total = 0.0f, sum[3] = {};
+    for (uint32_t i = 0; i < plant.count; i += 3) {
+        const GrassVertex* v = &field.vertices[plant.first + i];
+        float u[3], w[3];
+        for (int a = 0; a < 3; a++) {
+            u[a] = v[1].pos[a] - v[0].pos[a];
+            w[a] = v[2].pos[a] - v[0].pos[a];
+        }
+        const float across[3] = { u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0] };
+        const float side = std::hypot(across[0], across[2]) * 0.5f * 0.6366f; // turned any way round
+        const float above = std::fabs(across[1]) * 0.5f;
+        for (const auto& part : kPoints) {
+            const auto at = [&](auto get) { return get(v[0]) * part[0] + get(v[1]) * part[1] + get(v[2]) * part[2]; };
+            float color[3];
+            for (int c = 0; c < 3; c++) {
+                color[c] = at([c](const GrassVertex& k) { return k.color[c] / 255.0f; });
+            }
+            if (picture != nullptr) {
+                const float x = at([](const GrassVertex& k) { return k.uv[0]; });
+                const float y = at([](const GrassVertex& k) { return k.uv[1]; });
+                const uint32_t px = std::min((uint32_t)((x - std::floor(x)) * picture->width), picture->width - 1);
+                const uint32_t py = std::min((uint32_t)((y - std::floor(y)) * picture->height), picture->height - 1);
+                const uint8_t* pixel = &picture->rgba[((size_t)py * picture->width + px) * 4];
+                if (pixel[3] < 128) {
+                    continue;
+                }
+                for (int c = 0; c < 3; c++) {
+                    color[c] *= pixel[c] / 255.0f;
+                }
+            }
+            plant.side += side / 7.0f;
+            plant.above += above / 7.0f;
+            const float height = at([](const GrassVertex& k) { return k.height; });
+            const float weight = (side + above) * (0.1f + height);
+            total += weight;
+            for (int c = 0; c < 3; c++) {
+                sum[c] += color[c] * weight;
+            }
+        }
+    }
+    for (int c = 0; c < 3; c++) {
+        plant.color[c] = total > 0.0f ? sum[c] / total : 0.0f;
+    }
+}
+
 bool ReadPlant(GrassField& field, GrassReader& in) {
     GrassPlant plant = {};
     const float sway = std::clamp(in.Read<float>(), 0.0f, 1.0f);
@@ -108,6 +160,7 @@ bool ReadPlant(GrassField& field, GrassReader& in) {
         GrassVertex& vertex = field.vertices[plant.first + i];
         vertex.height = std::clamp(vertex.pos[1] / plant.top, 0.0f, 1.0f);
     }
+    LookFromAfar(field, plant);
     const uint32_t triangles = in.Read<uint32_t>();
     std::vector<GrassGround> ground;
     if (!in.Ok() || triangles > kMostTriangles - field.ground.size() || !in.Append(ground, triangles)) {

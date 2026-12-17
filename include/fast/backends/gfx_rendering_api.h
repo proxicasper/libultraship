@@ -100,6 +100,9 @@ class GfxRenderingAPI {
     // Artist Hub: draws the painted grass in frame.ranges into the framebuffer, viewport and scissor in use.
     virtual void DrawGrass(const GrassField& field, const GrassFrame& frame) {
     }
+    // Artist Hub: over the ground it grows on, the grass's colour where plants are left out, and its shade.
+    virtual void DrawGrassGround(const GrassField& field, const GrassFrame& frame) {
+    }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;
     virtual void SetTextureFilter(FilteringMode mode) = 0;

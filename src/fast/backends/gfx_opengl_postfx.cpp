@@ -536,6 +536,30 @@ bool GfxRenderingAPIOGL::DrawShadows(int fbId, const ShadowCasters& casters, con
 
 namespace {
 
+// What the plants and the ground under them share.
+#define GRASS_WIND R"GLSL(
+uniform float uTime;
+// Smooth random hills, 0..1, that don't repeat.
+float chance(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+float hills(vec2 p) {
+    vec2 cell = floor(p), f = p - cell;
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return mix(mix(chance(cell), chance(cell + vec2(1.0, 0.0)), f.x),
+               mix(chance(cell + vec2(0.0, 1.0)), chance(cell + vec2(1.0, 1.0)), f.x), f.y);
+}
+// How hard it blows there. at: along the wind and across it, in gusts.
+float gustAt(vec2 at, float travel) {
+    float big = hills(vec2((at.x - travel) * 1.7, at.y * 0.9 + travel * 0.13));
+    float small = hills(vec2((at.x - travel * 1.5) * 4.3 + 17.0, at.y * 2.6 - travel * 0.31 + 5.0));
+    float calm = hills(vec2((at.x - travel * 0.8) * 0.45 + 41.0, at.y * 0.4 + uTime * 0.035));
+    return smoothstep(0.25, 0.85, big * 0.68 + small * 0.32) * mix(0.35, 1.25, calm);
+}
+)GLSL"
+
 const char* kGrassVs = POSTFX_GLSL_VERSION R"GLSL(
 in vec3 aPos;
 in vec4 aColor;
@@ -553,7 +577,6 @@ uniform vec4 uEye;   // w: where the thinning starts
 uniform vec4 uLight; // w: where the last plant ends
 uniform vec2 uFog;
 uniform vec4 uWind; // x, z: the way it blows; strength; gust size
-uniform float uTime;
 uniform float uShine;
 uniform vec3 uAmbient;
 uniform vec3 uSunDirection[2];
@@ -569,19 +592,7 @@ out vec3 vGround;
 out float vHeight;
 out vec3 vColor;
 out float vFog;
-// Smooth random hills, 0..1, that don't repeat.
-float chance(vec2 p) {
-    vec3 q = fract(vec3(p.xyx) * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-float hills(vec2 p) {
-    vec2 cell = floor(p), f = p - cell;
-    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    return mix(mix(chance(cell), chance(cell + vec2(1.0, 0.0)), f.x),
-               mix(chance(cell + vec2(0.0, 1.0)), chance(cell + vec2(1.0, 1.0)), f.x), f.y);
-}
-void main() {
+)GLSL" GRASS_WIND R"GLSL(void main() {
     float keep = (uLight.w - distance(aRoot, uEye.xyz)) / (uLight.w - uEye.w);
     float size = clamp((keep - aShape.z) * 8.0, 0.0, 1.0) * aShape.y;
     // Where fewer plants are left, they are wider, so the field looks as full.
@@ -595,10 +606,7 @@ void main() {
     vec2 side = vec2(-uWind.y, uWind.x);
     vec2 at = vec2(dot(aRoot.xz, uWind.xy), dot(aRoot.xz, side)) / uWind.w;
     float travel = uTime * 0.19;
-    float big = hills(vec2((at.x - travel) * 1.7, at.y * 0.9 + travel * 0.13));
-    float small = hills(vec2((at.x - travel * 1.5) * 4.3 + 17.0, at.y * 2.6 - travel * 0.31 + 5.0));
-    float calm = hills(vec2((at.x - travel * 0.8) * 0.45 + 41.0, at.y * 0.4 + uTime * 0.035));
-    float gust = smoothstep(0.25, 0.85, big * 0.68 + small * 0.32) * mix(0.35, 1.25, calm);
+    float gust = gustAt(at, travel);
     // Narrow, wavering fronts inside the gusts, a few steps apart: these bend the blades furthest.
     float waver = (hills(at * 2.7 + vec2(9.0, uTime * 0.04)) - 0.5) * 0.3;
     float front = hills(vec2((at.x - travel * 1.3 + waver) * 7.0 + 23.0, at.y * 1.9 + travel * 0.2));
@@ -674,6 +682,84 @@ void main() {
 }
 )GLSL";
 
+const char* kGrassGroundVs = POSTFX_GLSL_VERSION R"GLSL(
+in vec3 aPos;
+in vec4 aTint;
+in vec4 aFacing; // the ground's normal; how thickly plants grow
+uniform mat4 uMatrix;
+uniform vec4 uDepthRow;
+uniform vec4 uEye;
+uniform vec2 uFog;
+uniform vec4 uWind;
+out vec3 vPos;
+out vec3 vTint;
+out vec3 vNormal;
+out float vWhere;
+out float vGust;
+out float vFog;
+)GLSL" GRASS_WIND R"GLSL(
+void main() {
+    vPos = aPos;
+    vTint = aTint.rgb * 3.984375;
+    vNormal = aFacing.xyz;
+    vWhere = aFacing.w;
+    vec2 at = vec2(dot(aPos.xz, uWind.xy), dot(aPos.xz, vec2(-uWind.y, uWind.x))) / uWind.w;
+    vGust = gustAt(at, uTime * 0.19);
+    // A little nearer, so it lies on the ground it was painted on.
+    vec4 pos = vec4(mix(aPos, uEye.xyz, 0.002), 1.0);
+    gl_Position = uMatrix * pos;
+    vFog = clamp(dot(uDepthRow, pos) / max(gl_Position.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kGrassGroundFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec3 vPos;
+in vec3 vTint;
+in vec3 vNormal;
+in float vWhere;
+in float vGust;
+in float vFog;
+uniform vec4 uEye;
+uniform vec4 uLight;
+uniform vec4 uWind;
+uniform vec3 uFogColor;
+uniform vec3 uCelLit;
+uniform vec3 uCelDark;
+uniform vec3 uCelSun;
+uniform vec3 uCel;
+uniform vec3 uPlant; // its colour
+out vec4 oColor;
+uniform vec3 uCover; // how much of the ground full paint covers, from the side and from above; how much it varies
+)GLSL" GRASS_WIND R"GLSL(
+void main() {
+    vec3 away = vPos - uEye.xyz;
+    float dist = max(length(away), 1.0);
+    float down = abs(away.y) / dist;
+    // The plants that are left out here (kGrassVs: fewer but wider), and how much of the ground they would hide.
+    float keep = clamp((uLight.w - dist) / (uLight.w - uEye.w), 0.0, 1.0);
+    float missing = 1.0 - min(keep * (1.0 + 0.8 * (1.0 - keep)), 1.0);
+    float thick = (uCover.x * sqrt(1.0 - down * down) + uCover.y * down) / max(down, 0.05);
+    // Never all of it: the ground's own picture keeps it from looking flat.
+    float cover = 0.85 * (1.0 - exp(-thick * vWhere * missing));
+    vec3 light = uLight.rgb;
+    if (uCel.z > 0.5) {
+        vec3 up = dot(vNormal, vNormal) > 0.01 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
+        light = mix(uCelDark, uCelLit, smoothstep(uCel.x - uCel.y, uCel.x + uCel.y, dot(up, uCelSun)));
+    }
+    // Clumps, and the wind still passing over where no plant bends.
+    float clumps = hills(vPos.xz / 45.0) * 0.6 + hills(vPos.xz / 170.0) * 0.4 - 0.5;
+    // Tufts and blades, as far as they are big enough to see.
+    float pixel = max(length(fwidth(vPos.xz)), 0.001);
+    float grain = (hills(vPos.xz / 16.0) - 0.5) * clamp(1.5 - pixel / 16.0, 0.0, 1.0) +
+                  (hills(vPos.xz / 5.0 + 7.0) - 0.5) * clamp(1.5 - pixel / 5.0, 0.0, 1.0);
+    float look = 1.06 + clumps * (0.25 + uCover.z) + grain * 0.75 + (vGust - 0.45) * 0.3 * min(uWind.z, 1.0);
+    vec3 color = mix(min(uPlant * vTint * light * look, vec3(1.0)), uFogColor, vFog);
+    // Light that got caught in the plants doesn't reach the ground.
+    float shade = 0.45 * (1.0 - exp(-(uCover.x + uCover.y) * vWhere)) * (1.0 - vFog) * (1.0 - missing);
+    oColor = vec4(color * cover, 1.0 - (1.0 - cover) * (1.0 - shade));
+}
+)GLSL";
+
 struct GrassGl {
     bool tried = false;
     GLuint program = 0, vao = 0, vbo = 0;
@@ -686,6 +772,75 @@ struct GrassGl {
     GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
+
+struct GrassGroundGl {
+    bool tried = false;
+    GLuint program = 0, vao = 0, vbo = 0;
+    uint32_t generation = 0;
+    struct Part {
+        GLint first;
+        GLsizei count;
+    };
+    std::vector<Part> parts; // each plant's ground
+} sGrassGround;
+
+bool InitGrassGround() {
+    sGrassGround.tried = true;
+    const GLuint vs = Compile(GL_VERTEX_SHADER, kGrassGroundVs), fs = Compile(GL_FRAGMENT_SHADER, kGrassGroundFs);
+    if (vs == 0 || fs == 0) {
+        return false;
+    }
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glBindAttribLocation(program, 0, "aPos");
+    glBindAttribLocation(program, 1, "aTint");
+    glBindAttribLocation(program, 2, "aFacing");
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        return false;
+    }
+    glGenVertexArrays(1, &sGrassGround.vao);
+    glGenBuffers(1, &sGrassGround.vbo);
+    glBindVertexArray(sGrassGround.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, sGrassGround.vbo);
+    const GLsizei stride = sizeof(GrassGroundCorner);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassGroundCorner, pos));
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassGroundCorner, tint));
+    glVertexAttribPointer(2, 4, GL_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassGroundCorner, normal));
+    for (int i = 0; i < 3; i++) {
+        glEnableVertexAttribArray(i);
+    }
+    sGrassGround.program = program;
+    return true;
+}
+
+void UploadGrassGround(const GrassField& field) {
+    std::vector<GrassGroundCorner> corners;
+    corners.reserve(field.ground.size() * 3);
+    sGrassGround.parts.assign(field.plants.size(), { 0, 0 });
+    for (const GrassCell& cell : field.cells) { // in the order of their plants
+        GrassGroundGl::Part& part = sGrassGround.parts[cell.plant];
+        if (part.count == 0) {
+            part.first = (GLint)corners.size();
+        }
+        part.count += (GLsizei)cell.count * 3;
+        for (uint32_t i = cell.first; i < cell.first + cell.count; i++) {
+            for (GrassGroundCorner corner : field.ground[i].corners) {
+                corner.where /= 2; // sent along with the normal, as a signed byte
+                corners.push_back(corner);
+            }
+        }
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, sGrassGround.vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(corners.size() * sizeof(GrassGroundCorner)), corners.data(),
+                 GL_STATIC_DRAW);
+    sGrassGround.generation = field.generation;
+}
 
 bool InitGrass() {
     sGrass.tried = true;
@@ -857,6 +1012,51 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
         }
         BindGrassCell(range.cell, cell);
         glDrawArraysInstanced(GL_TRIANGLES, (GLint)plant.first, (GLsizei)plant.count, (GLsizei)range.copies);
+    }
+}
+
+void GfxRenderingAPIOGL::DrawGrassGround(const GrassField& field, const GrassFrame& frame) {
+    if (sGrassGround.tried && sGrassGround.program == 0) {
+        return;
+    }
+    const SavedState saved;
+    if (!sGrassGround.tried && !InitGrassGround()) {
+        fprintf(stderr, "[effects] the ground under painted grass is disabled: setup failed\n");
+        return;
+    }
+    glBindVertexArray(sGrassGround.vao);
+    if (sGrassGround.generation != field.generation) {
+        UploadGrassGround(field);
+    }
+    glEnable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_LEQUAL);
+    // The alpha that's there says how the ground is lit (Shading.h): it stays.
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    const GLuint program = sGrassGround.program;
+    glUseProgram(program);
+    const auto at = [program](const char* name) { return glGetUniformLocation(program, name); };
+    glUniformMatrix4fv(at("uMatrix"), 1, GL_FALSE, &frame.matrix[0][0]);
+    glUniform4fv(at("uDepthRow"), 1, frame.depthRow);
+    glUniform4f(at("uEye"), frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd);
+    glUniform4f(at("uLight"), frame.light[0], frame.light[1], frame.light[2], frame.farEnd);
+    glUniform2f(at("uFog"), frame.fogMul, frame.fogOffset);
+    glUniform3fv(at("uFogColor"), 1, frame.fogColor);
+    glUniform4fv(at("uWind"), 1, frame.wind);
+    glUniform1f(at("uTime"), frame.time);
+    glUniform3fv(at("uCelLit"), 1, field.celLit);
+    glUniform3fv(at("uCelDark"), 1, field.celDark);
+    glUniform3fv(at("uCelSun"), 1, field.celSun);
+    glUniform3f(at("uCel"), field.celEdge, field.celSoft, field.cel ? 1.0f : 0.0f);
+    for (size_t i = 0; i < sGrassGround.parts.size(); i++) {
+        const GrassPlant& plant = field.plants[i];
+        const float size = (plant.smallest + plant.largest) * 0.5f;
+        const float plants = plant.density / 10000.0f * size * size;
+        glUniform3fv(at("uPlant"), 1, plant.color);
+        glUniform3f(at("uCover"), plants * plant.side, plants * plant.above, plant.variation);
+        glDrawArrays(GL_TRIANGLES, sGrassGround.parts[i].first, sGrassGround.parts[i].count);
     }
 }
 

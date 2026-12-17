@@ -4927,7 +4927,7 @@ void Interpreter::DrawGrass() {
         return;
     }
     Flush();
-    GrassFrame frame;
+    GrassFrame& frame = mGrassFrame;
     float matrix[4][4];
     memcpy(matrix, mRsp->P_matrix, sizeof(matrix));
     for (int r = 0; r < 4; r++) {
@@ -4945,11 +4945,8 @@ void Interpreter::DrawGrass() {
     const auto now = std::chrono::steady_clock::now();
     sWindClock += std::min(std::chrono::duration<double>(now - sLast).count(), 0.1) * field.windSpeed;
     sLast = now;
-    frame.time = (float)fmod(sWindClock, 10000.0);
+    frame.time = field.windClock = (float)fmod(sWindClock, 10000.0);
     SelectGrass(field, matrix, frame);
-    if (frame.ranges.empty()) {
-        return;
-    }
     const GfxClipParameters clip = mRapi->GetClipParameters();
     for (int r = 0; r < 4; r++) {
         if (clip.z_is_from_0_to_1) {
@@ -4969,7 +4966,19 @@ void Interpreter::DrawGrass() {
     mRenderingState.viewport = mRdp->viewport;
     mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
     mRenderingState.scissor = mRdp->scissor;
-    mRapi->DrawGrass(field, frame);
+    if (!frame.ranges.empty()) {
+        mRapi->DrawGrass(field, frame);
+    }
+    mGrassGround = true;
+}
+
+// Before the shadows, so they fall on it as on the plants.
+void Interpreter::DrawGrassGround() {
+    if (mGrassGround && !mFbActive) {
+        Flush();
+        mRapi->DrawGrassGround(GetGrassField(), mGrassFrame);
+    }
+    mGrassGround = false;
 }
 
 // The sky snapshot is copied right after the skybox is drawn, so the matrix in use is the
@@ -5038,7 +5047,10 @@ bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     const uint32_t what = C0(0, 8);
     if (what == G_SUNSHADOWS_DRAW) {
+        gfx->DrawGrassGround();
         gfx->DrawShadows();
+    } else if (what == G_SUNSHADOWS_GRASS_GROUND) {
+        gfx->DrawGrassGround();
     } else if (what == G_SUNSHADOWS_GRASS) {
         gfx->DrawGrass();
     } else {
@@ -6083,6 +6095,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mGetPixelDepthCached.clear();
 
     mCurMtxReplacements = &mtx_replacements;
+    mGrassGround = false;
     PostFxSettings& fx = GetPostFxSettings();
     fx.lightPath.At(mInterpolationT, fx.toLight);
     fx.sunPath.At(mInterpolationT, fx.sunDirection);

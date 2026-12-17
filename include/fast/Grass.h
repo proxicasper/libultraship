@@ -42,6 +42,8 @@ struct GrassPlant {
     float density, smallest, largest, variation;
     uint32_t seed;
     float reach, top; // how far its corners are from its root, sideways and up
+    // What it looks like from afar: its colour, and how much it covers seen from the side and from above, at size 1.
+    float color[3], side, above;
 };
 
 struct GrassGroundCorner {
@@ -92,6 +94,7 @@ struct GrassField {
     // x, z: the way it blows; strength (0: still); size of the gusts in game units.
     float wind[4] = { 1.0f, 0.0f, 0.0f, 1200.0f };
     float windSpeed = 1.0f;
+    float windClock = 0.0f; // set when drawn: GrassFrame::time, so sounds can follow the gusts
     float windShine = 0.0f; // how much passing gusts brighten the grass
 };
 GrassField& GetGrassField();
