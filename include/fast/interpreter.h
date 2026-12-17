@@ -458,6 +458,7 @@ class Interpreter {
     // Artist Hub shadows (SunShadows.h).
     void CollectShadowCasters(bool collect, bool objectsOnly);
     void DrawShadows();
+    void DrawGrass(); // Grass.h
 
     enum class Caster { None, Solid, CutOut };
     Caster CasterKind() const;

@@ -4918,6 +4918,59 @@ void Interpreter::DrawShadows() {
     fx.shadow.ready = mRapi->DrawShadows(mRendersToFb ? mGameFb : 0, mCasters, fx);
 }
 
+void Interpreter::DrawGrass() {
+    GrassField& field = GetGrassField();
+    double eye[4];
+    EyeInModelSpace(mRsp->P_matrix, eye);
+    if (field.cells.empty() || mFbActive || fabs(eye[3]) < 1e-12) {
+        return;
+    }
+    Flush();
+    GrassFrame frame;
+    float matrix[4][4];
+    memcpy(matrix, mRsp->P_matrix, sizeof(matrix));
+    for (int r = 0; r < 4; r++) {
+        matrix[r][0] = AdjXForAspectRatio(matrix[r][0]);
+        frame.depthRow[r] = matrix[r][2];
+    }
+    for (int c = 0; c < 3; c++) {
+        frame.eye[c] = (float)(eye[c] / eye[3]);
+        frame.light[c] = field.light[c];
+    }
+    memcpy(frame.wind, field.wind, sizeof(frame.wind));
+    // Advanced bit by bit, so changing the speed doesn't make the grass jump.
+    static auto sLast = std::chrono::steady_clock::now();
+    static double sWindClock = 0.0;
+    const auto now = std::chrono::steady_clock::now();
+    sWindClock += std::min(std::chrono::duration<double>(now - sLast).count(), 0.1) * field.windSpeed;
+    sLast = now;
+    frame.time = (float)fmod(sWindClock, 10000.0);
+    SelectGrass(field, matrix, frame);
+    if (frame.ranges.empty()) {
+        return;
+    }
+    const GfxClipParameters clip = mRapi->GetClipParameters();
+    for (int r = 0; r < 4; r++) {
+        if (clip.z_is_from_0_to_1) {
+            matrix[r][2] = (matrix[r][2] + matrix[r][3]) / 2.0f;
+        }
+        if (clip.invertY) {
+            matrix[r][1] = -matrix[r][1];
+        }
+    }
+    memcpy(frame.matrix, matrix, sizeof(matrix));
+    frame.fogColor[0] = mRdp->fog_color.r / 255.0f;
+    frame.fogColor[1] = mRdp->fog_color.g / 255.0f;
+    frame.fogColor[2] = mRdp->fog_color.b / 255.0f;
+    frame.fogMul = mRsp->fog_mul / 255.0f;
+    frame.fogOffset = mRsp->fog_offset / 255.0f;
+    mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
+    mRenderingState.viewport = mRdp->viewport;
+    mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
+    mRenderingState.scissor = mRdp->scissor;
+    mRapi->DrawGrass(field, frame);
+}
+
 // The sky snapshot is copied right after the skybox is drawn, so the matrix in use is the
 // camera of this drawn frame (already interpolated). The effects draw their sky with it.
 void Interpreter::CaptureSkyCamera(const float viewProjection[4][4]) {
@@ -4985,6 +5038,8 @@ bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
     const uint32_t what = C0(0, 8);
     if (what == G_SUNSHADOWS_DRAW) {
         gfx->DrawShadows();
+    } else if (what == G_SUNSHADOWS_GRASS) {
+        gfx->DrawGrass();
     } else {
         gfx->CollectShadowCasters(true, what == G_SUNSHADOWS_COLLECT_OBJECTS);
     }

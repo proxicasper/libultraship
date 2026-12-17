@@ -1,0 +1,348 @@
+#include "fast/Grass.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <tuple>
+
+namespace Fast {
+namespace {
+
+constexpr float kCellSize = 500.0f;
+constexpr uint32_t kMostPixels = 4096;      // along a side of a picture
+constexpr uint32_t kMostCorners = 100000;   // in one plant
+constexpr uint32_t kMostTriangles = 400000; // of painted ground
+constexpr float kMostDensity = 1000.0f;
+constexpr size_t kMostDrawn = 2500000; // vertices in a frame; beyond it the grass ends closer by
+constexpr size_t kMostGrown = 40000;   // plants in a frame, once the first view is filled
+constexpr float kForget = 1500.0f;     // how far past the last plant a cell is kept
+
+static_assert(sizeof(GrassGroundCorner) == 24 && sizeof(GrassGround) == 76);
+
+class GrassReader {
+  public:
+    explicit GrassReader(const std::vector<uint8_t>& data) : mData(data) {
+    }
+    template <typename T> T Read() {
+        T value{};
+        Copy(&value, 1);
+        return value;
+    }
+    template <typename T> bool Copy(T* to, size_t count) {
+        if (!mOk || count > (mData.size() - mOffset) / sizeof(T)) {
+            mOk = false;
+            return false;
+        }
+        std::memcpy(to, mData.data() + mOffset, count * sizeof(T));
+        mOffset += count * sizeof(T);
+        return true;
+    }
+    template <typename T> bool Append(std::vector<T>& to, size_t count) {
+        if (!mOk || count > (mData.size() - mOffset) / sizeof(T)) {
+            mOk = false;
+            return false;
+        }
+        to.resize(to.size() + count);
+        return Copy(to.data() + to.size() - count, count);
+    }
+    bool Ok() const {
+        return mOk;
+    }
+
+  private:
+    const std::vector<uint8_t>& mData;
+    size_t mOffset = 0;
+    bool mOk = true;
+};
+
+bool Usable(const float* values, size_t count) {
+    return std::all_of(values, values + count, [](float v) { return std::fabs(v) < 1e6f; });
+}
+
+bool ReadPlant(GrassField& field, GrassReader& in) {
+    GrassPlant plant = {};
+    const float sway = std::clamp(in.Read<float>(), 0.0f, 1.0f);
+    plant.rootBlend = std::clamp(in.Read<float>(), 0.0f, 1.0f);
+    float numbers[4] = {};
+    in.Copy(numbers, 4);
+    if (!Usable(numbers, 4)) {
+        return false;
+    }
+    plant.density = std::clamp(numbers[0], 0.0f, kMostDensity);
+    plant.smallest = std::clamp(numbers[1], 0.0f, 100.0f);
+    plant.largest = std::clamp(numbers[2], plant.smallest, 100.0f);
+    plant.variation = std::clamp(numbers[3], 0.0f, 1.0f);
+    plant.seed = in.Read<uint32_t>();
+    plant.picture = -1;
+    const uint32_t width = in.Read<uint32_t>(), height = in.Read<uint32_t>();
+    if (width > kMostPixels || height > kMostPixels) {
+        return false;
+    }
+    if (width > 0 && height > 0) {
+        plant.picture = (int32_t)field.pictures.size();
+        GrassPicture picture = { width, height, {} };
+        in.Append(picture.rgba, (size_t)width * height * 4);
+        field.pictures.push_back(std::move(picture));
+    }
+    plant.first = (uint32_t)field.vertices.size();
+    plant.count = in.Read<uint32_t>();
+    if (!in.Ok() || plant.count == 0 || plant.count % 3 != 0 || plant.count > kMostCorners) {
+        return false;
+    }
+    plant.top = 1e-3f;
+    for (uint32_t i = 0; i < plant.count; i++) {
+        GrassVertex vertex = {};
+        in.Copy(vertex.pos, 3);
+        in.Copy(vertex.color, 4);
+        in.Copy(vertex.uv, 2);
+        if (!in.Ok() || !Usable(vertex.pos, 3) || !Usable(vertex.uv, 2)) {
+            return false;
+        }
+        vertex.color[3] = (uint8_t)(vertex.color[3] * sway);
+        plant.top = std::max(plant.top, vertex.pos[1]);
+        plant.reach = std::max({ plant.reach, std::hypot(vertex.pos[0], vertex.pos[2]), -vertex.pos[1] });
+        field.vertices.push_back(vertex);
+    }
+    for (uint32_t i = 0; i < plant.count; i++) {
+        GrassVertex& vertex = field.vertices[plant.first + i];
+        vertex.height = std::clamp(vertex.pos[1] / plant.top, 0.0f, 1.0f);
+    }
+    const uint32_t triangles = in.Read<uint32_t>();
+    std::vector<GrassGround> ground;
+    if (!in.Ok() || triangles > kMostTriangles - field.ground.size() || !in.Append(ground, triangles)) {
+        return false;
+    }
+    std::map<std::pair<int, int>, std::vector<const GrassGround*>> places;
+    for (const GrassGround& triangle : ground) {
+        float middle[2] = {};
+        for (const GrassGroundCorner& corner : triangle.corners) {
+            if (!Usable(corner.pos, 3)) {
+                return false;
+            }
+            middle[0] += corner.pos[0] / 3.0f;
+            middle[1] += corner.pos[2] / 3.0f;
+        }
+        places[{ (int)std::floor(middle[0] / kCellSize), (int)std::floor(middle[1] / kCellSize) }].push_back(&triangle);
+    }
+    for (const auto& [place, triangles] : places) {
+        GrassCell cell = {};
+        cell.plant = (uint32_t)field.plants.size();
+        cell.first = (uint32_t)field.ground.size();
+        cell.count = (uint32_t)triangles.size();
+        std::fill_n(cell.low, 3, 1e9f);
+        std::fill_n(cell.high, 3, -1e9f);
+        for (const GrassGround* triangle : triangles) {
+            for (const GrassGroundCorner& corner : triangle->corners) {
+                for (int a = 0; a < 3; a++) {
+                    cell.low[a] = std::min(cell.low[a], corner.pos[a]);
+                    cell.high[a] = std::max(cell.high[a], corner.pos[a]);
+                }
+            }
+            field.ground.push_back(*triangle);
+        }
+        for (int a = 0; a < 3; a++) {
+            cell.low[a] -= plant.reach * plant.largest;
+            cell.high[a] += a == 1 ? plant.top * plant.largest * 1.75f : plant.reach * plant.largest;
+        }
+        field.cells.push_back(std::move(cell));
+    }
+    field.plants.push_back(plant);
+    return in.Ok();
+}
+
+bool ReadField(GrassField& field, GrassReader& in) {
+    if (in.Read<uint32_t>() != 0x53415247 || in.Read<uint32_t>() != 5) { // "GRAS", version
+        return false;
+    }
+    const uint32_t plants = in.Read<uint32_t>();
+    for (uint32_t i = 0; i < plants; i++) {
+        if (!ReadPlant(field, in)) {
+            return false;
+        }
+    }
+    return in.Ok();
+}
+
+void Empty(GrassField& field) {
+    field.vertices = {};
+    field.pictures = {};
+    field.plants = {};
+    field.ground = {};
+    field.cells = {};
+    field.reach = 1.0f;
+    field.generation++;
+}
+
+// The same random numbers as core/grass.py.
+uint32_t Mix(uint32_t value) {
+    value ^= value >> 16;
+    value *= 0x7FEB352Du;
+    value ^= value >> 15;
+    value *= 0x846CA68Bu;
+    return value ^ (value >> 16);
+}
+
+double Chance(uint32_t plant, uint32_t which) {
+    return Mix(plant + (which + 1) * 0x9E3779B9u) / 4294967296.0;
+}
+
+uint8_t Byte(double value) {
+    return (uint8_t)std::clamp(std::lround(value), 0l, 255l);
+}
+
+void Forget(GrassCell& cell) {
+    cell.stamp = 0;
+    cell.copies = {};
+}
+
+} // namespace
+
+GrassField& GetGrassField() {
+    static GrassField sField;
+    return sField;
+}
+
+void ClearGrass(GrassField& field) {
+    if (!field.cells.empty()) {
+        Empty(field);
+    }
+}
+
+bool LoadGrass(GrassField& field, const std::vector<uint8_t>& data) {
+    Empty(field);
+    GrassReader in(data);
+    if (!ReadField(field, in)) {
+        Empty(field);
+        return false;
+    }
+    return true;
+}
+
+void GrowGrass(GrassField& field, GrassCell& cell) {
+    const GrassPlant& plant = field.plants[cell.plant];
+    cell.copies.clear();
+    for (uint32_t n = cell.first; n < cell.first + cell.count; n++) {
+        const GrassGround& ground = field.ground[n];
+        const GrassGroundCorner* c = ground.corners;
+        double u[3], v[3];
+        for (int a = 0; a < 3; a++) {
+            u[a] = (double)c[1].pos[a] - c[0].pos[a];
+            v[a] = (double)c[2].pos[a] - c[0].pos[a];
+        }
+        const double across[3] = { u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0] };
+        const double area = std::sqrt(across[0] * across[0] + across[1] * across[1] + across[2] * across[2]) * 0.5;
+        const double expected = std::min(area / 10000.0 * plant.density, 100000.0);
+        const uint32_t own = Mix(plant.seed * 0x9E3779B1u + ground.id + 1);
+        const uint32_t count = (uint32_t)expected + (Chance(Mix(own), 0) < expected - std::floor(expected) ? 1 : 0);
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t one = Mix(own + (i + 1) * 0x9E3779B9u);
+            double s = Chance(one, 0), t = Chance(one, 1);
+            if (s + t > 1.0) {
+                s = 1.0 - s;
+                t = 1.0 - t;
+            }
+            const double parts[3] = { 1.0 - s - t, s, t };
+            const auto here = [&](auto get) { return parts[0] * get(c[0]) + parts[1] * get(c[1]) + parts[2] * get(c[2]); };
+            const double weight = here([](const GrassGroundCorner& k) { return k.where / 255.0; });
+            if (Chance(one, 2) >= weight) {
+                continue;
+            }
+            GrassCopy copy = {};
+            copy.turn = (float)(Chance(one, 3) * 6.283185307179586);
+            copy.size = (float)((plant.smallest + (plant.largest - plant.smallest) * Chance(one, 4)) * (0.6 + 0.4 * weight));
+            const double level = 1.0 + (Chance(one, 5) * 2.0 - 1.0) * plant.variation;
+            const double shift = (Chance(one, 6) * 2.0 - 1.0) * plant.variation * 0.5;
+            const double warm[3] = { level * (1.0 + shift), level, level * (1.0 - shift) };
+            copy.rank = (float)Chance(one, 7);
+            for (int a = 0; a < 3; a++) {
+                copy.root[a] = (float)(c[0].pos[a] + u[a] * s + v[a] * t);
+                copy.tint[a] = Byte(here([a](const GrassGroundCorner& k) { return (double)k.tint[a]; }) * warm[a]);
+                copy.ground[a] = Byte(here([a](const GrassGroundCorner& k) { return (double)k.ground[a]; }));
+                copy.normal[a] = (int8_t)here([a](const GrassGroundCorner& k) { return (double)k.normal[a]; });
+            }
+            copy.tint[3] = Byte((0.25 + 1.5 * here([](const GrassGroundCorner& k) { return k.height / 255.0; })) * 64.0);
+            copy.ground[3] = c[0].light;
+            cell.copies.push_back(copy);
+        }
+    }
+    std::sort(cell.copies.begin(), cell.copies.end(),
+              [](const GrassCopy& a, const GrassCopy& b) { return a.rank < b.rank; });
+    cell.copies.shrink_to_fit();
+    cell.stamp = ++field.stamps;
+}
+
+void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
+    frame.ranges.clear();
+    frame.nearEnd = field.nearEnd * field.reach;
+    frame.farEnd = field.farEnd * field.reach;
+    bool bare = true; // nothing grown yet: fill the whole view at once
+    static std::vector<std::pair<float, uint32_t>> sSeen;
+    sSeen.clear();
+    for (uint32_t index = 0; index < field.cells.size(); index++) {
+        GrassCell& cell = field.cells[index];
+        float square = 0.0f;
+        for (int a = 0; a < 3; a++) {
+            const float away = std::max({ cell.low[a] - frame.eye[a], frame.eye[a] - cell.high[a], 0.0f });
+            square += away * away;
+        }
+        const float distance = std::sqrt(square);
+        if (cell.stamp != 0) {
+            bare = false;
+            if (distance > field.farEnd + kForget) {
+                Forget(cell);
+            }
+        }
+        if (distance >= frame.farEnd) {
+            continue;
+        }
+        // Outside when all eight corners are past the same side of the view.
+        unsigned outside = 0x1F;
+        const float swing = 30.0f; // how far the wind can move a plant
+        for (int i = 0; i < 8 && outside != 0; i++) {
+            const float p[4] = { (i & 1) ? cell.high[0] + swing : cell.low[0] - swing, (i & 2) ? cell.high[1] : cell.low[1] - swing,
+                                 (i & 4) ? cell.high[2] + swing : cell.low[2] - swing, 1.0f };
+            float clip[4] = {};
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    clip[c] += p[r] * m[r][c];
+                }
+            }
+            outside &= (clip[0] < -clip[3] ? 1u : 0u) | (clip[0] > clip[3] ? 2u : 0u) | (clip[1] < -clip[3] ? 4u : 0u) |
+                       (clip[1] > clip[3] ? 8u : 0u) | (clip[3] <= 0.0f ? 16u : 0u);
+        }
+        if (outside == 0) {
+            sSeen.push_back({ distance, index });
+        }
+    }
+    // Nearest first: they are grown first, and hide what's behind them.
+    std::sort(sSeen.begin(), sSeen.end());
+    size_t grown = 0, drawn = 0;
+    for (const auto& [distance, index] : sSeen) {
+        GrassCell& cell = field.cells[index];
+        if (cell.stamp == 0) {
+            if (!bare && grown >= kMostGrown) {
+                continue; // next frame
+            }
+            GrowGrass(field, cell);
+            grown += cell.copies.size();
+        }
+        // The shader makes plants smaller by the same measure, so none disappear at once.
+        const float keep = (frame.farEnd - distance) / (frame.farEnd - frame.nearEnd);
+        const auto end = std::partition_point(cell.copies.begin(), cell.copies.end(),
+                                              [keep](const GrassCopy& copy) { return copy.rank < keep; });
+        const uint32_t copies = (uint32_t)(end - cell.copies.begin());
+        if (copies > 0) {
+            frame.ranges.push_back({ index, copies });
+            drawn += (size_t)copies * field.plants[cell.plant].count;
+        }
+    }
+    // Little by little, so the edge of the grass never jumps.
+    if (drawn > kMostDrawn) {
+        field.reach = std::max(field.reach * 0.98f, 0.15f);
+    } else if (drawn < kMostDrawn * 3 / 4) {
+        field.reach = std::min(field.reach * 1.01f, 1.0f);
+    }
+}
+
+} // namespace Fast

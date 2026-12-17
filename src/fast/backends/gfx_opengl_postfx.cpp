@@ -5,6 +5,8 @@
 
 #include <stdio.h>
 #include <string>
+#include <unordered_map>
+#include <vector>
 #include "fast/backends/gfx_opengl.h"
 #include "fast/backends/postfx_passes.h"
 #include "fast/backends/postfx_shader.h"
@@ -512,6 +514,307 @@ bool GfxRenderingAPIOGL::DrawShadows(int fbId, const ShadowCasters& casters, con
     glDisable(GL_BLEND);
     DrawPass(pass, textures, params);
     return true;
+}
+
+namespace {
+
+const char* kGrassVs = POSTFX_GLSL_VERSION R"GLSL(
+in vec3 aPos;
+in vec4 aColor;
+in vec2 aUv;
+in float aHeight;
+// Of the whole plant:
+in vec3 aRoot;
+in vec3 aShape; // turn, size, rank
+in vec4 aTint;
+in vec4 aGround;
+in vec3 aNormal;
+uniform mat4 uMatrix;
+uniform vec4 uDepthRow;
+uniform vec4 uEye;   // w: where the thinning starts
+uniform vec4 uLight; // w: where the last plant ends
+uniform vec2 uFog;
+uniform vec4 uWind; // x, z: the way it blows; strength; gust size
+uniform float uTime;
+uniform float uShine;
+uniform vec3 uAmbient;
+uniform vec3 uSunDirection[2];
+uniform vec3 uSunColor[2];
+out vec2 vUv;
+out vec3 vGround;
+out float vHeight;
+out vec3 vColor;
+out float vFog;
+// Smooth random hills, 0..1, that don't repeat.
+float chance(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+float hills(vec2 p) {
+    vec2 cell = floor(p), f = p - cell;
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return mix(mix(chance(cell), chance(cell + vec2(1.0, 0.0)), f.x),
+               mix(chance(cell + vec2(0.0, 1.0)), chance(cell + vec2(1.0, 1.0)), f.x), f.y);
+}
+void main() {
+    float keep = (uLight.w - distance(aRoot, uEye.xyz)) / (uLight.w - uEye.w);
+    float size = clamp((keep - aShape.z) * 8.0, 0.0, 1.0) * aShape.y;
+    // Where fewer plants are left, they are wider, so the field looks as full.
+    float wide = size * (1.0 + 0.8 * clamp(1.0 - keep, 0.0, 1.0));
+    float s = sin(aShape.x), c = cos(aShape.x);
+    vec3 p = aRoot + vec3((aPos.x * c + aPos.z * s) * wide, aPos.y * size * aTint.a * 3.984375,
+                          (aPos.z * c - aPos.x * s) * wide);
+    // Wind: gusts of every shape roll across the field the way it blows, small ones overtaking the big ones, with
+    // calm spells in between. Nothing in it repeats.
+    float strength = uWind.z;
+    vec2 side = vec2(-uWind.y, uWind.x);
+    vec2 at = vec2(dot(aRoot.xz, uWind.xy), dot(aRoot.xz, side)) / uWind.w;
+    float travel = uTime * 0.19;
+    float big = hills(vec2((at.x - travel) * 1.7, at.y * 0.9 + travel * 0.13));
+    float small = hills(vec2((at.x - travel * 1.5) * 4.3 + 17.0, at.y * 2.6 - travel * 0.31 + 5.0));
+    float calm = hills(vec2((at.x - travel * 0.8) * 0.45 + 41.0, at.y * 0.4 + uTime * 0.035));
+    float gust = smoothstep(0.25, 0.85, big * 0.68 + small * 0.32) * mix(0.35, 1.25, calm);
+    // Narrow, wavering fronts inside the gusts, a few steps apart: these bend the blades furthest.
+    float waver = (hills(at * 2.7 + vec2(9.0, uTime * 0.04)) - 0.5) * 0.3;
+    float front = hills(vec2((at.x - travel * 1.3 + waver) * 7.0 + 23.0, at.y * 1.9 + travel * 0.2));
+    front = smoothstep(0.5, 0.85, front) * (0.3 + 0.7 * min(gust, 1.0));
+    // Every plant flutters at its own pace, more when a gust passes.
+    float own = fract(sin(dot(aRoot.xz, vec2(12.9898, 78.233))) * 43758.5453);
+    float pace = 0.75 + 0.5 * fract(own * 57.31);
+    float flutter = (sin(uTime * 3.1 * pace + own * 6.2832) * 0.25 + sin(uTime * 5.3 * pace + own * 10.7) * 0.1) *
+                    (0.4 + gust);
+    // The wind veers a little from place to place and over time.
+    float veer = (hills(vec2(at.x - travel, at.y) * 0.8 + vec2(71.0, uTime * 0.05)) - 0.5) * 1.1;
+    vec2 blow = uWind.xy * cos(veer) + side * sin(veer);
+    float tall = max(p.y - aRoot.y, 0.0);
+    float bend = strength * aColor.a * (0.2 + 0.65 * gust + 0.45 * front + flutter);
+    vec2 lean = (blow * bend + side * strength * aColor.a * flutter * 0.4) * tall * 0.45;
+    p.xz += lean;
+    p.y -= dot(lean, lean) / max(2.0 * tall, 1.0); // bends rather than stretches
+    vec4 pos = vec4(p, 1.0);
+    gl_Position = uMatrix * pos;
+    // Where a front bends the blades over, they catch the light, most at the tips. The rest gets a little darker,
+    // so the field as a whole stays as bright as it was.
+    float shine = uShine * (front - 0.12) * aColor.a * min(strength * 2.0, 1.0);
+    vColor = aColor.rgb * aTint.rgb * 3.984375 * (1.0 + 1.1 * shine) * uLight.rgb;
+    vUv = aUv;
+    // The ground as the game shows it here, to fade the roots into.
+    vec3 light = uAmbient;
+    for (int i = 0; i < 2; i++) {
+        light += uSunColor[i] * max(dot(aNormal, uSunDirection[i]), 0.0);
+    }
+    vGround = aGround.rgb * (aGround.a > 0.5 ? min(light, vec3(1.0)) : vec3(1.0));
+    vHeight = aHeight;
+    vFog = clamp(dot(uDepthRow, pos) / max(gl_Position.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kGrassFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec2 vUv;
+in vec3 vColor;
+in vec3 vGround;
+in float vHeight;
+in float vFog;
+uniform vec3 uFogColor;
+uniform float uRootBlend;
+uniform sampler2D uPicture;
+uniform vec2 uPictureSize; // in pixels; 0: no picture
+out vec4 oColor;
+void main() {
+    vec3 color = vColor;
+    if (uPictureSize.x > 0.0) {
+        vec4 picture = texture(uPicture, vUv);
+        // Far away, small blades average out to nearly nothing; this keeps them from vanishing.
+        vec2 dx = dFdx(vUv) * uPictureSize, dy = dFdy(vUv) * uPictureSize;
+        float level = max(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)), 0.0);
+        if (picture.a * (1.0 + 0.25 * level) < 0.5) {
+            discard;
+        }
+        color *= picture.rgb;
+    }
+    color = min(color, vec3(1.0));
+    if (uRootBlend > 0.0) {
+        color = mix(vGround, color, smoothstep(0.0, uRootBlend, vHeight));
+    }
+    oColor = vec4(mix(color, uFogColor, vFog), 1.0);
+}
+)GLSL";
+
+struct GrassGl {
+    bool tried = false;
+    GLuint program = 0, vao = 0, vbo = 0;
+    uint32_t generation = 0;
+    struct Cell {
+        uint32_t stamp;
+        GLuint vbo;
+    };
+    std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor;
+    std::vector<GLuint> pictures;
+} sGrass;
+
+bool InitGrass() {
+    sGrass.tried = true;
+    if (glVertexAttribDivisor == nullptr || glDrawArraysInstanced == nullptr) {
+        return false; // needs OpenGL 3.3
+    }
+    const GLuint vs = Compile(GL_VERTEX_SHADER, kGrassVs), fs = Compile(GL_FRAGMENT_SHADER, kGrassFs);
+    if (vs == 0 || fs == 0) {
+        return false;
+    }
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    const char* names[9] = { "aPos",   "aColor", "aUv",     "aHeight", "aRoot",
+                             "aShape", "aTint",  "aGround", "aNormal" };
+    for (int i = 0; i < 9; i++) {
+        glBindAttribLocation(program, i, names[i]);
+    }
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        return false;
+    }
+    sGrass.matrix = glGetUniformLocation(program, "uMatrix");
+    sGrass.depthRow = glGetUniformLocation(program, "uDepthRow");
+    sGrass.eye = glGetUniformLocation(program, "uEye");
+    sGrass.light = glGetUniformLocation(program, "uLight");
+    sGrass.fog = glGetUniformLocation(program, "uFog");
+    sGrass.fogColor = glGetUniformLocation(program, "uFogColor");
+    sGrass.wind = glGetUniformLocation(program, "uWind");
+    sGrass.time = glGetUniformLocation(program, "uTime");
+    sGrass.shine = glGetUniformLocation(program, "uShine");
+    sGrass.rootBlend = glGetUniformLocation(program, "uRootBlend");
+    sGrass.ambient = glGetUniformLocation(program, "uAmbient");
+    sGrass.sunDirection = glGetUniformLocation(program, "uSunDirection");
+    sGrass.sunColor = glGetUniformLocation(program, "uSunColor");
+    sGrass.pictureSize = glGetUniformLocation(program, "uPictureSize"); // uPicture stays at unit 0
+    glGenVertexArrays(1, &sGrass.vao);
+    glGenBuffers(1, &sGrass.vbo);
+    glBindVertexArray(sGrass.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, sGrass.vbo);
+    const GLsizei stride = sizeof(GrassVertex);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassVertex, pos));
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassVertex, color));
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassVertex, uv));
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassVertex, height));
+    for (int i = 0; i < 9; i++) {
+        glEnableVertexAttribArray(i);
+        glVertexAttribDivisor(i, i < 4 ? 0 : 1);
+    }
+    sGrass.program = program;
+    return true;
+}
+
+// Points the plant attributes at a cell's plants, uploading them when they are new.
+void BindGrassCell(uint32_t index, const GrassCell& cell) {
+    GrassGl::Cell& own = sGrass.cells.try_emplace(index, GrassGl::Cell{ 0, 0 }).first->second;
+    if (own.vbo == 0) {
+        glGenBuffers(1, &own.vbo);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, own.vbo);
+    if (own.stamp != cell.stamp) {
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cell.copies.size() * sizeof(GrassCopy)), cell.copies.data(),
+                     GL_STATIC_DRAW);
+        own.stamp = cell.stamp;
+    }
+    const GLsizei stride = sizeof(GrassCopy);
+    glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassCopy, root));
+    glVertexAttribPointer(5, 3, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassCopy, turn));
+    glVertexAttribPointer(6, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, tint));
+    glVertexAttribPointer(7, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, ground));
+    glVertexAttribPointer(8, 3, GL_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, normal));
+}
+
+// Frees what belongs to another field, or to cells forgotten since.
+void ForgetGrassCells(const GrassField& field, bool all) {
+    for (auto it = sGrass.cells.begin(); it != sGrass.cells.end();) {
+        if (all || it->first >= field.cells.size() || field.cells[it->first].stamp == 0) {
+            glDeleteBuffers(1, &it->second.vbo);
+            it = sGrass.cells.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void UploadGrassPictures(const GrassField& field) {
+    glDeleteTextures((GLsizei)sGrass.pictures.size(), sGrass.pictures.data());
+    sGrass.pictures.assign(field.pictures.size(), 0);
+    glGenTextures((GLsizei)sGrass.pictures.size(), sGrass.pictures.data());
+    for (size_t i = 0; i < field.pictures.size(); i++) {
+        const GrassPicture& picture = field.pictures[i];
+        glBindTexture(GL_TEXTURE_2D, sGrass.pictures[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)picture.width, (GLsizei)picture.height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, picture.rgba.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+}
+
+} // namespace
+
+void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& frame) {
+    if (sGrass.tried && sGrass.program == 0) {
+        return;
+    }
+    const SavedState saved;
+    if (!sGrass.tried && !InitGrass()) {
+        fprintf(stderr, "[effects] painted grass disabled: setup failed\n");
+        return;
+    }
+    glBindVertexArray(sGrass.vao);
+    glActiveTexture(GL_TEXTURE0);
+    ForgetGrassCells(field, sGrass.generation != field.generation);
+    if (sGrass.generation != field.generation) {
+        UploadGrassPictures(field);
+        glBindBuffer(GL_ARRAY_BUFFER, sGrass.vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(field.vertices.size() * sizeof(GrassVertex)), field.vertices.data(),
+                     GL_STATIC_DRAW);
+        sGrass.generation = field.generation;
+    }
+    glEnable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LEQUAL);
+    glUseProgram(sGrass.program);
+    glUniformMatrix4fv(sGrass.matrix, 1, GL_FALSE, &frame.matrix[0][0]);
+    glUniform4fv(sGrass.depthRow, 1, frame.depthRow);
+    glUniform4f(sGrass.eye, frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd);
+    glUniform4f(sGrass.light, frame.light[0], frame.light[1], frame.light[2], frame.farEnd);
+    glUniform2f(sGrass.fog, frame.fogMul, frame.fogOffset);
+    glUniform3fv(sGrass.fogColor, 1, frame.fogColor);
+    glUniform4fv(sGrass.wind, 1, frame.wind);
+    glUniform1f(sGrass.time, frame.time);
+    glUniform1f(sGrass.shine, field.windShine);
+    glUniform3fv(sGrass.ambient, 1, field.ambient);
+    glUniform3fv(sGrass.sunDirection, 2, &field.sunDirection[0][0]);
+    glUniform3fv(sGrass.sunColor, 2, &field.sunColor[0][0]);
+    const GrassPlant* shown = nullptr;
+    for (const GrassRange& range : frame.ranges) {
+        const GrassCell& cell = field.cells[range.cell];
+        const GrassPlant& plant = field.plants[cell.plant];
+        if (&plant != shown) {
+            shown = &plant;
+            glUniform1f(sGrass.rootBlend, plant.rootBlend);
+            if (plant.picture >= 0) {
+                const GrassPicture& picture = field.pictures[plant.picture];
+                glBindTexture(GL_TEXTURE_2D, sGrass.pictures[plant.picture]);
+                glUniform2f(sGrass.pictureSize, (float)picture.width, (float)picture.height);
+            } else {
+                glUniform2f(sGrass.pictureSize, 0.0f, 0.0f);
+            }
+        }
+        BindGrassCell(range.cell, cell);
+        glDrawArraysInstanced(GL_TRIANGLES, (GLint)plant.first, (GLsizei)plant.count, (GLsizei)range.copies);
+    }
 }
 
 } // namespace Fast

@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <set>
 #include "imconfig.h"
+#include "fast/Grass.h"
 #include "fast/PostFx.h"
 
 namespace Fast {
@@ -91,6 +92,9 @@ class GfxRenderingAPI {
     // game is drawing to, where the light doesn't reach. False when it can't, e.g. with MSAA.
     virtual bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) {
         return false;
+    }
+    // Artist Hub: draws the painted grass in frame.ranges into the framebuffer, viewport and scissor in use.
+    virtual void DrawGrass(const GrassField& field, const GrassFrame& frame) {
     }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;

@@ -1,0 +1,120 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+// Painted grass: ground painted in Blender (the Artist Hub extension) on which small plants grow. Only the paint is
+// kept; the plants around the camera are grown as they come into view and forgotten when they're far away, so a
+// scene can have any number. They are drawn straight from video memory, apart from the game's display lists: the
+// game sets the field, the interpreter works out what is in view for each drawn frame, the rendering backend draws.
+
+namespace Fast {
+
+// A corner of a plant, as modelled.
+struct GrassVertex {
+    float pos[3];
+    uint8_t color[4]; // RGB, and how much the wind moves it
+    float uv[2];
+    float height; // how high up the plant, 0..1
+};
+
+// One plant in the field.
+struct GrassCopy {
+    float root[3];
+    float turn, size;
+    float rank;        // 0..1 at random: far away, the plants with the highest ranks go first
+    uint8_t tint[4];   // RGB: what its colour is multiplied with, 64 = 1; how far it's stretched upward, 64 = 1
+    uint8_t ground[4]; // the ground's colour; 255: lit by the game, 0: its light is painted on
+    int8_t normal[4];  // the ground's
+};
+
+// A plant's picture, shown where its alpha is at least half. Top row first.
+struct GrassPicture {
+    uint32_t width, height;
+    std::vector<uint8_t> rgba;
+};
+
+struct GrassPlant {
+    uint32_t first, count; // in `vertices`
+    int32_t picture;       // in `pictures`, or -1
+    float rootBlend;       // how far up the ground's colour fades out; 0: none
+    float density, smallest, largest, variation;
+    uint32_t seed;
+    float reach, top; // how far its corners are from its root, sideways and up
+};
+
+struct GrassGroundCorner {
+    float pos[3];
+    uint8_t tint[3], height;
+    uint8_t ground[3], light;
+    int8_t normal[3];
+    uint8_t where;
+};
+struct GrassGround {
+    uint32_t id;
+    GrassGroundCorner corners[3];
+};
+
+// Neighbouring painted ground of one plant.
+struct GrassCell {
+    uint32_t plant;
+    uint32_t first, count; // in `ground`
+    float low[3], high[3];
+    uint32_t stamp = 0;            // 0: not grown; otherwise new each time, so backends know to upload it
+    std::vector<GrassCopy> copies; // lowest rank first
+};
+
+struct GrassField {
+    uint32_t generation = 0; // changes whenever another field is loaded
+    std::vector<GrassVertex> vertices;
+    std::vector<GrassPicture> pictures;
+    std::vector<GrassPlant> plants;
+    std::vector<GrassGround> ground;
+    std::vector<GrassCell> cells;
+    uint32_t stamps = 0;
+    float reach = 1.0f; // how much of the distances below is used; less when too much is in view
+    // Set by the game every frame.
+    float light[3] = { 1.0f, 1.0f, 1.0f };
+    // The same light in parts, for ground that isn't flat: the light from everywhere, then two from a direction.
+    float ambient[3] = { 1.0f, 1.0f, 1.0f };
+    float sunDirection[2][3] = {};
+    float sunColor[2][3] = {};
+    float nearEnd = 1500.0f; // up to here every plant is drawn
+    float farEnd = 6000.0f;  // from here on none are
+    // x, z: the way it blows; strength (0: still); size of the gusts in game units.
+    float wind[4] = { 1.0f, 0.0f, 0.0f, 1200.0f };
+    float windSpeed = 1.0f;
+    float windShine = 0.0f; // how much passing gusts brighten the grass
+};
+GrassField& GetGrassField();
+
+// `data` as the Blender extension writes it (core/grass.py says how). False when it can't be read; the field is
+// then empty.
+bool LoadGrass(GrassField& field, const std::vector<uint8_t>& data);
+void ClearGrass(GrassField& field);
+// Puts the plants on a cell's ground: the same ones as Blender shows (core/grass.py, scatter).
+void GrowGrass(GrassField& field, GrassCell& cell);
+
+struct GrassRange {
+    uint32_t cell, copies; // the first ones of a cell
+};
+
+struct GrassFrame {
+    float matrix[4][4]; // clip = (pos, 1) * matrix, ready for the backend's clip space
+    float eye[3];
+    float nearEnd, farEnd;
+    float light[3];
+    float fogColor[3];
+    float fogMul, fogOffset; // fog = game depth / w * fogMul + fogOffset, 0..1
+    float depthRow[4];       // game depth = dot(depthRow, (pos, 1))
+    float wind[4];
+    float time; // the wind's clock: seconds, sped up or slowed by the wind speed
+    std::vector<GrassRange> ranges; // nearest first
+};
+
+// What can be seen through a matrix (before any change for the backend's clip space) from frame.eye. Grows what
+// comes into view, and sets the frame's distances.
+void SelectGrass(GrassField& field, const float viewProjection[4][4], GrassFrame& frame);
+
+} // namespace Fast
