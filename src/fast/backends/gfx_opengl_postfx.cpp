@@ -558,6 +558,12 @@ uniform float uShine;
 uniform vec3 uAmbient;
 uniform vec3 uSunDirection[2];
 uniform vec3 uSunColor[2];
+uniform vec3 uCelLit;
+uniform vec3 uCelDark;
+uniform vec3 uCelSun;
+uniform vec3 uCel; // edge, softness, 1 on cel shaded ground
+uniform float uEven;
+out float vTold;
 out vec2 vUv;
 out vec3 vGround;
 out float vHeight;
@@ -615,14 +621,22 @@ void main() {
     // Where a front bends the blades over, they catch the light, most at the tips. The rest gets a little darker,
     // so the field as a whole stays as bright as it was.
     float shine = uShine * (front - 0.12) * aColor.a * min(strength * 2.0, 1.0);
-    vColor = aColor.rgb * aTint.rgb * 3.984375 * (1.0 + 1.1 * shine) * uLight.rgb;
     vUv = aUv;
     // The ground as the game shows it here, to fade the roots into.
     vec3 light = uAmbient;
     for (int i = 0; i < 2; i++) {
         light += uSunColor[i] * max(dot(aNormal, uSunDirection[i]), 0.0);
     }
-    vGround = aGround.rgb * (aGround.a > 0.5 ? min(light, vec3(1.0)) : vec3(1.0));
+    light = min(light, vec3(1.0));
+    vec3 lit = uLight.rgb;
+    if (uCel.z > 0.5) {
+        vec3 up = dot(aNormal, aNormal) > 0.01 ? normalize(aNormal) : vec3(0.0, 1.0, 0.0);
+        light = lit = mix(uCelDark, uCelLit, smoothstep(uCel.x - uCel.y, uCel.x + uCel.y, dot(up, uCelSun)));
+    }
+    vColor = aColor.rgb * aTint.rgb * 3.984375 * (1.0 + 1.1 * shine) * lit;
+    vGround = aGround.rgb * (aGround.a > 0.5 ? light : vec3(1.0));
+    float bright = dot(lit, vec3(0.299, 0.587, 0.114));
+    vTold = uEven > 0.0 ? clamp(sqrt(bright / uEven * 0.5), 0.01, 1.0) * 254.0 / 255.0 : 1.0;
     vHeight = aHeight;
     vFog = clamp(dot(uDepthRow, pos) / max(gl_Position.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
 }
@@ -634,6 +648,7 @@ in vec3 vColor;
 in vec3 vGround;
 in float vHeight;
 in float vFog;
+in float vTold;
 uniform vec3 uFogColor;
 uniform float uRootBlend;
 uniform sampler2D uPicture;
@@ -655,7 +670,7 @@ void main() {
     if (uRootBlend > 0.0) {
         color = mix(vGround, color, smoothstep(0.0, uRootBlend, vHeight));
     }
-    oColor = vec4(mix(color, uFogColor, vFog), 1.0);
+    oColor = vec4(mix(color, uFogColor, vFog), vTold);
 }
 )GLSL";
 
@@ -668,7 +683,7 @@ struct GrassGl {
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -710,6 +725,11 @@ bool InitGrass() {
     sGrass.ambient = glGetUniformLocation(program, "uAmbient");
     sGrass.sunDirection = glGetUniformLocation(program, "uSunDirection");
     sGrass.sunColor = glGetUniformLocation(program, "uSunColor");
+    sGrass.celLit = glGetUniformLocation(program, "uCelLit");
+    sGrass.celDark = glGetUniformLocation(program, "uCelDark");
+    sGrass.celSun = glGetUniformLocation(program, "uCelSun");
+    sGrass.cel = glGetUniformLocation(program, "uCel");
+    sGrass.even = glGetUniformLocation(program, "uEven");
     sGrass.pictureSize = glGetUniformLocation(program, "uPictureSize"); // uPicture stays at unit 0
     glGenVertexArrays(1, &sGrass.vao);
     glGenBuffers(1, &sGrass.vbo);
@@ -815,6 +835,11 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUniform3fv(sGrass.ambient, 1, field.ambient);
     glUniform3fv(sGrass.sunDirection, 2, &field.sunDirection[0][0]);
     glUniform3fv(sGrass.sunColor, 2, &field.sunColor[0][0]);
+    glUniform3fv(sGrass.celLit, 1, field.celLit);
+    glUniform3fv(sGrass.celDark, 1, field.celDark);
+    glUniform3fv(sGrass.celSun, 1, field.celSun);
+    glUniform3f(sGrass.cel, field.celEdge, field.celSoft, field.cel ? 1.0f : 0.0f);
+    glUniform1f(sGrass.even, field.evenLight);
     const GrassPlant* shown = nullptr;
     for (const GrassRange& range : frame.ranges) {
         const GrassCell& cell = field.cells[range.cell];

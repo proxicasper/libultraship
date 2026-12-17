@@ -80,6 +80,12 @@ struct GrassField {
     float ambient[3] = { 1.0f, 1.0f, 1.0f };
     float sunDirection[2][3] = {};
     float sunColor[2][3] = {};
+    // On cel shaded ground: lit or in shade, nothing in between, as the default shader's celShade does it.
+    bool cel = false;
+    float celLit[3] = {}, celDark[3] = {};
+    float celSun[3] = { 0.0f, 1.0f, 0.0f }; // the way to the main light
+    float celEdge = 0.0f, celSoft = 0.1f;
+    float evenLight = 0.0f; // how bright what's fully lit is; above 0, the grass tells Godlight how lit it is (Shading.h)
     float nearEnd = 1500.0f; // up to here every plant is drawn
     float farEnd = 6000.0f;  // from here on none are
     float lensReach = 1.0f;  // a long lens looks this many times further

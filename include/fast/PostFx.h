@@ -81,6 +81,9 @@ struct PostFxSettings {
     MovingDirection lightPath;
     float lightColor[3] = { 1.0f, 1.0f, 1.0f };
     float shadowEvenLight = 0.9f; // how much of its colour reaches a surface lit by it
+    // How bright level ground is, 1: fully lit. Less when the sun is low, and shadows get darker along with it, or
+    // they would fade away at dawn and dusk.
+    float shadowLevel = 1.0f;
     float shadeColor[3] = { 0.4f, 0.4f, 0.4f }; // all other light: what is left in a shadow
     bool lightBeams = false;                    // the light also shows in the air (outdoors)
     ShadowLamp lamp;                            // the strongest lamp near the player

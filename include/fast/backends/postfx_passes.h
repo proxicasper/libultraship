@@ -88,7 +88,7 @@ constexpr int kPostFxInputs = 8;
 //  P[30] camera position, shadow strength
 //  P[31] direction to the light, strength of the light in the air (shadows: how far there is a main light)
 //  P[32] light colour
-//  P[33] colour of all other light
+//  P[33] colour of all other light, how bright level ground is
 //  P[34..36] world position -> (u, v, 1) * distance in the lamp's shadow map
 //  P[37] lamp position, radius
 //  P[38] lamp colour, strength of its shadows
@@ -270,6 +270,7 @@ inline void FillShadowParams(const PostFxSettings& s, int w, int h, float (&P)[k
     P[0][1] = 1.0f / (float)h;
     P[1][3] = (float)POSTFX_PASS_SHADOW;
     P[31][3] = s.shadowContrast;
+    P[33][3] = s.shadowLevel;
     for (int i = 0; i < 3; i++) {
         P[32][i] *= s.shadowEvenLight;
     }

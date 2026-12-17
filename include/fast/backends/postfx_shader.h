@@ -470,7 +470,7 @@ float3 shadowTint(float2 uv) {
     // Brightness counts from 1: fully in the main light.
     float3 weights = float3(0.299, 0.587, 0.114);
     float without = dot(P[33].rgb, weights) / max(dot(saturate(P[33].rgb + P[32].rgb), weights), 0.001);
-    float tone = lerp(1.0, max(without, 0.4), P[30].w);
+    float tone = lerp(1.0, max(without, 0.4) * P[33].w, P[30].w);
     float now = known ? told * told * (2.0 * 255.0 * 255.0 / (254.0 * 254.0)) : 1.0;
     // Shading is never darker than a shadow, or an edge would show where one turns into the other.
     float wanted = lerp(now, lerp(max(now, tone), tone, shade), P[31].w);
