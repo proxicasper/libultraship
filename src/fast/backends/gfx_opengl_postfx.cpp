@@ -33,7 +33,7 @@ void main() {
 const char* kPostFxFsHead = POSTFX_GLSL_VERSION R"GLSL(
 in vec2 vUv;
 out vec4 oColor;
-uniform vec4 P[39];
+uniform vec4 P[40];
 uniform sampler2D uTex0;
 uniform sampler2D uTex1;
 uniform sampler2D uTex2;
@@ -361,6 +361,24 @@ void DrawPass(const PostFxPass& pass, const GLuint (&textures)[POSTFX_TEX_COUNT]
 }
 
 } // namespace
+
+bool GfxRenderingAPIOGL::ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) {
+    GLint bound = 0, alignment = 4, w = 0, h = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)(uintptr_t)texture);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    const bool fits = w == (GLint)width && h == (GLint)height;
+    if (fits) {
+        rgba.resize((size_t)width * height * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    }
+    glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+    return fits;
+}
 
 void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     const FramebufferOGL& fb = mFrameBuffers[fbId];

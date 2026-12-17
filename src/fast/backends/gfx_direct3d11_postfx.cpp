@@ -27,7 +27,7 @@ namespace {
 // In front of the shared shader (postfx_shader.h). One pixel shader is compiled per pass (PASS).
 const char* kPostFxHlslHead = R"HLSL(
 cbuffer PostFxCB : register(b3) {
-    float4 P[39];
+    float4 P[40];
 }
 Texture2D uTex0 : register(t0);
 Texture2D uTex1 : register(t1);

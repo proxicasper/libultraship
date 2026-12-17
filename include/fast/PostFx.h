@@ -149,12 +149,20 @@ struct PostFxSettings {
     float camRight[3] = { 1.0f, 0.0f, 0.0f };
     float camUp[3] = { 0.0f, 1.0f, 0.0f };
 
+    // Depth of field, for photo mode.
+    bool depthOfField = false;
+    float dofFocus = 200.0f; // distance to what's in focus, in game units
+    float dofRange = 20.0f;  // how far in front of and behind it things are sharp too
+    float dofBlur = 0.015f;  // how far a point far behind it spreads, in screen heights
+    float dofNear = 10.0f, dofFar = 12800.0f; // the camera's
+
     // Depth range used to turn the depth buffer into distances (game units).
     float zNear = 10.0f;
     float zFar = 12800.0f;
 
     bool Any() const {
-        return active && (bloom || ambientOcclusion || haze || godlight || grading || adjust || modernSky);
+        return active && (bloom || ambientOcclusion || haze || godlight || grading || adjust || modernSky ||
+                          depthOfField);
     }
 };
 

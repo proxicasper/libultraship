@@ -30,6 +30,7 @@ enum PostFxTex {
     POSTFX_AIR0, // light in the air
     POSTFX_AIR1,
     POSTFX_OUT, // the frame with the effects on it
+    POSTFX_DOF, // depth of field, halfway
     POSTFX_MENU_HALF,
     POSTFX_MENU0,
     POSTFX_MENU1,
@@ -50,6 +51,7 @@ enum PostFxPassType {
     POSTFX_PASS_SHADOW, // darkens the game's picture where the light doesn't reach (see DrawShadows)
     POSTFX_PASS_AIR,
     POSTFX_PASS_COMPOSITE,
+    POSTFX_PASS_DOF,
     POSTFX_PASS_COUNT,
 };
 
@@ -90,7 +92,9 @@ constexpr int kPostFxInputs = 8;
 //  P[34..36] world position -> (u, v, 1) * distance in the lamp's shadow map
 //  P[37] lamp position, radius
 //  P[38] lamp colour, strength of its shadows
-constexpr int kPostFxParams = 39;
+//  P[39] depth of field: focus distance, sharp range around it, blur far behind it, most blur (pixels)
+//        (its passes have how many samples and how much of the blur in P[0].zw)
+constexpr int kPostFxParams = 40;
 
 struct PostFxPass {
     PostFxPassType type;
@@ -110,7 +114,7 @@ struct PostFxFrame {
 };
 
 inline bool PostFxWantsDepth(const PostFxSettings& s) {
-    return s.ambientOcclusion || s.haze || s.godlight;
+    return s.ambientOcclusion || s.haze || s.godlight || s.depthOfField;
 }
 
 inline bool PostFxWantsSky(const PostFxSettings& s) {
@@ -240,6 +244,10 @@ inline void FillPostFxParams(const PostFxSettings& s, const PostFxFrame& f, floa
     P[31][3] = 0.0f;
     P[37][3] = s.lamp.radius;
     P[38][3] = s.lamp.strength * s.shadowStrength;
+    P[39][0] = s.dofFocus;
+    P[39][1] = s.dofRange;
+    P[39][2] = s.dofBlur * f.height;
+    P[39][3] = P[39][2] * 1.5f; // in front of the focus it would grow without end
     for (int i = 0; i < 8; i++) {
         P[18 + i / 4][i % 4] = s.mixHue[i];
         P[20 + i / 4][i % 4] = s.mixSaturation[i];
@@ -357,6 +365,18 @@ template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const Pos
             { POSTFX_SOURCE, s.bloom ? POSTFX_HALF0 : POSTFX_NONE, s.bloom ? POSTFX_QUARTER0 : POSTFX_NONE,
               f.hasHudSnapshot ? POSTFX_HUD_SNAPSHOT : POSTFX_NONE, depth, ao ? POSTFX_AO0 : POSTFX_NONE,
               air ? POSTFX_AIR0 : POSTFX_NONE, godlight ? POSTFX_SUN1 : POSTFX_NONE });
+        if (s.depthOfField && f.hasDepth) {
+            // A wide disc of samples, then a small one that fills the gaps between them.
+            constexpr float kSamples = 160.0f;
+            P[2][2] = s.dofNear;
+            P[2][3] = s.dofFar;
+            run(POSTFX_PASS_DOF, POSTFX_DOF, POSTFX_OUT, kSamples, 1.0f,
+                { POSTFX_OUT, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth });
+            run(POSTFX_PASS_DOF, POSTFX_OUT, POSTFX_DOF, 24.0f, 1.6f / sqrtf(kSamples),
+                { POSTFX_DOF, POSTFX_NONE, POSTFX_NONE, POSTFX_NONE, depth });
+            P[2][2] = s.zNear;
+            P[2][3] = s.zFar;
+        }
     }
 
     // Menu background: the shown frame blurred at a quarter of its size, then smoothed back up

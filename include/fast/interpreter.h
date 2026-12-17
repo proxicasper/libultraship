@@ -437,6 +437,8 @@ class Interpreter {
     void AdjustPixelDepthCoordinates(float& x, float& y);
     void GetPixelDepthPrepare(float x, float y);
     uint16_t GetPixelDepth(float x, float y);
+    // The depth (0 near .. 1 far) in the last picture at (u, v), (0, 0) its top left corner.
+    float DepthAt(float u, float v);
     void RegisterBlendedTexture(const char* name, uint8_t* mask, uint8_t* replacement);
     void UnregisterBlendedTexture(const char* name);
 

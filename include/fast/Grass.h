@@ -82,6 +82,7 @@ struct GrassField {
     float sunColor[2][3] = {};
     float nearEnd = 1500.0f; // up to here every plant is drawn
     float farEnd = 6000.0f;  // from here on none are
+    float lensReach = 1.0f;  // a long lens looks this many times further
     // x, z: the way it blows; strength (0: still); size of the gusts in game units.
     float wind[4] = { 1.0f, 0.0f, 0.0f, 1200.0f };
     float windSpeed = 1.0f;

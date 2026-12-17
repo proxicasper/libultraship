@@ -81,6 +81,10 @@ class GfxRenderingAPI {
     virtual void* GetFramebufferTextureId(int fbId) = 0;
     // Artist Hub screen effects: process framebuffer fbId and return the texture to show
     // instead. Backends without effects return the framebuffer's own texture.
+    // Reads a finished picture (what PostProcess returned) as RGBA, top row first. False when that isn't possible.
+    virtual bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) {
+        return false;
+    }
     virtual void* PostProcess(int fbId, const PostFxSettings& settings) {
         return GetFramebufferTextureId(fbId);
     }

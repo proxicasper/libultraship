@@ -102,6 +102,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
     void* GetFramebufferTextureId(int fbId) override;
 #ifndef USE_OPENGLES
+    bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) override;
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;

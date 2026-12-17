@@ -1,5 +1,6 @@
 #include "fast/Fast3dGui.h"
 #include "fast/PostFx.h"
+#include "fast/Picture.h"
 
 #include "fast/Fast3dWindow.h"
 #include "ship/Context.h"
@@ -355,6 +356,10 @@ void Fast3dGui::CalculateGameViewport() {
             interpreter->mCurDimensions.height = vertRes;
             break;
         }
+    }
+    if (const PictureRequest& picture = GetPictureRequest(); picture.width != 0) {
+        interpreter->mCurDimensions.width = picture.width;
+        interpreter->mCurDimensions.height = picture.height;
     }
 
     ImGui::End();

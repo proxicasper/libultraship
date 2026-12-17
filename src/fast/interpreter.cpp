@@ -33,6 +33,7 @@
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/PostFx.h"
+#include "fast/Picture.h"
 #include "fast/ShaderMemory.h"
 #include "fast/FrameStats.h"
 #include "fast/Shading.h"
@@ -5923,6 +5924,11 @@ PostFxSettings& GetPostFxSettings() {
     return sSettings;
 }
 
+PictureRequest& GetPictureRequest() {
+    static PictureRequest sRequest;
+    return sRequest;
+}
+
 namespace {
 // Effects run only while the game keeps drawing world frames.
 bool PostFxWanted() {
@@ -6000,7 +6006,7 @@ void Interpreter::StartFrame() {
         if (!fx.menuBlur) {
             fx.menuBackdrop = 0;
         }
-        mPostFx = fx.runEffects || fx.menuBlur;
+        mPostFx = fx.runEffects || fx.menuBlur || GetPictureRequest().width != 0;
         // Paused, the last frame stays on screen, and its shadow map with it.
         fx.shadow.ready = fx.shadow.ready && fx.freezeDepth;
     }
@@ -6138,6 +6144,17 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             FrameTimer timer(GetFrameStats().effectsMs);
             mGfxFrameBuffer = (uintptr_t)mRapi->PostProcess(shownFb, GetPostFxSettings());
         }
+        if (PictureRequest& picture = GetPictureRequest(); picture.width != 0 && picture.ready) {
+            std::vector<uint8_t> rgba;
+            if (!mRapi->ReadPicture((void*)mGfxFrameBuffer, mCurDimensions.width, mCurDimensions.height, rgba)) {
+                rgba.clear();
+            }
+            const auto done = std::move(picture.done);
+            picture = {};
+            if (done) {
+                done(std::move(rgba), mCurDimensions.width, mCurDimensions.height);
+            }
+        }
     } else if (mFbActive) {
         // Failsafe reset to main framebuffer to prevent softlocking the renderer
         mFbActive = 0;
@@ -6255,6 +6272,15 @@ void Interpreter::AdjustPixelDepthCoordinates(float& x, float& y) {
 void Interpreter::GetPixelDepthPrepare(float x, float y) {
     AdjustPixelDepthCoordinates(x, y);
     mGetPixelDepthPending.emplace(x, y);
+}
+
+float Interpreter::DepthAt(float u, float v) {
+    const float w = (float)mCurDimensions.width, h = (float)mCurDimensions.height;
+    const std::pair<float, float> at = { std::clamp(std::floor(u * w), 0.0f, w - 1.0f),
+                                         std::clamp(std::floor((1.0f - v) * h), 1.0f, h - 1.0f) };
+    const auto found = mRapi->GetPixelDepth(mRendersToFb ? mGameFb : 0, { at });
+    const auto it = found.find(at);
+    return it != found.end() ? std::min(it->second / 65532.0f, 1.0f) : 1.0f;
 }
 
 uint16_t Interpreter::GetPixelDepth(float x, float y) {

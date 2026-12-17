@@ -4,7 +4,7 @@
 // the part that GLSL, HLSL and Metal's language have in common; each backend puts a short prelude in
 // front that defines the differences:
 //   float2..4, lerp, frac, atan2, saturate   as in HLSL
-//   P                    the parameters (float4[39], listed in postfx_passes.h)
+//   P                    the parameters (float4[40], listed in postfx_passes.h)
 //   TEX(uTexN, uv)       texture N (0 to 3, 5 to 7) at uv, linear filtering, edges clamped
 //   DEPTH(uv)            the depth (texture 4) at uv as a float, no filtering
 //   PASS                 the pass to run (PostFxPassType)
@@ -498,6 +498,38 @@ float lightInAir(float2 uv, float2 fragCoord) {
     return sum / 32.0 * (1.0 - exp(-reach / 900.0));
 }
 
+// How far a point this far away spreads, in pixels.
+float blurCircle(float dist) {
+    return min(max(abs(dist - P[39].x) - P[39].y, 0.0) / max(dist, 1.0) * P[39].z, P[39].w);
+}
+
+// Depth of field: the average of everything around that spreads as far as here.
+float3 depthOfField(float2 uv) {
+    float here = linearDepth(DEPTH(uv));
+    float scale = P[0].w;
+    float hereSize = blurCircle(here) * scale;
+    float most = P[39].w * scale;
+    float3 sum = TEX(uTex0, uv).rgb;
+    sum *= sum; // squared, about linear light, so bright spots stay bright
+    float total = 1.0;
+    int count = int(P[0].z + 0.5);
+    FX_LOOP for (int i = 0; i < count; i++) {
+        float r = most * sqrt((float(i) + 0.5) / float(count));
+        float a = float(i) * 2.39996323;
+        float2 at = uv + float2(cos(a), sin(a)) * r * P[0].xy;
+        float3 c = TEX(uTex0, at).rgb;
+        float there = linearDepth(DEPTH(at));
+        float size = blurCircle(there) * scale;
+        // What's further away can't spread over something sharp in front of it.
+        if (there > here) {
+            size = min(size, hereSize * 2.0);
+        }
+        sum += lerp(sum / total, c * c, smoothstep(r - 0.5, r + 0.5, size));
+        total += 1.0;
+    }
+    return sqrt(sum / total);
+}
+
 // vUv runs from (0, 0) at the first row of the texture (the top of the screen); fragCoord is in pixels.
 float4 postFxMain(float2 vUv, float2 fragCoord) {
     if (PASS == 0) {
@@ -577,6 +609,10 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
         // 9: light in the air
         float air = lightInAir(vUv, fragCoord);
         return float4(air, air, air, 1.0);
+    }
+    if (PASS == 11) {
+        // 11: depth of field
+        return float4(depthOfField(vUv), 1.0);
     }
     // 10: composite
     float3 src = TEX(uTex0, vUv).rgb;

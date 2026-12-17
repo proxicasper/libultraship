@@ -274,8 +274,8 @@ void GrowGrass(GrassField& field, GrassCell& cell) {
 
 void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     frame.ranges.clear();
-    frame.nearEnd = field.nearEnd * field.reach;
-    frame.farEnd = field.farEnd * field.reach;
+    frame.nearEnd = field.nearEnd * field.reach * field.lensReach;
+    frame.farEnd = field.farEnd * field.reach * field.lensReach;
     bool bare = true; // nothing grown yet: fill the whole view at once
     static std::vector<std::pair<float, uint32_t>> sSeen;
     sSeen.clear();
@@ -289,7 +289,7 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
         const float distance = std::sqrt(square);
         if (cell.stamp != 0) {
             bare = false;
-            if (distance > field.farEnd + kForget) {
+            if (distance > field.farEnd * field.lensReach + kForget) {
                 Forget(cell);
             }
         }
