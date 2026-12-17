@@ -224,6 +224,7 @@ void Empty(GrassField& field) {
     field.ground = {};
     field.cells = {};
     field.reach = 1.0f;
+    field.walker = {};
     field.generation++;
 }
 
@@ -395,6 +396,98 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
         field.reach = std::max(field.reach * 0.98f, 0.15f);
     } else if (drawn < kMostDrawn * 3 / 4) {
         field.reach = std::min(field.reach * 1.01f, 1.0f);
+    }
+}
+
+void StepWalker(GrassWalker& walker, float seconds) {
+    constexpr int N = GrassWalker::kCells;
+    constexpr float kCell = GrassWalker::kCell, kRun = 100.0f; // units a second
+    if (seconds <= 0.0f || (!walker.here && walker.spots.empty())) {
+        return;
+    }
+    float far = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        far = std::max(far, fabsf(walker.feet[c] - walker.at[c]));
+    }
+    if (walker.spots.empty() || (walker.here && far > 200.0f)) { // just arrived, or put somewhere else
+        walker.spots.assign(N * N, { { 0.0f, 0.0f }, 0.0f, walker.feet[1] });
+        walker.speeds.assign(N * N * 2, 0.0f);
+        walker.places.assign(N * N * 2, INT32_MIN);
+        std::copy_n(walker.feet, 3, walker.at);
+        walker.run = 0.0f;
+    }
+    walker.clock = fmodf(walker.clock + seconds, 1000.0f);
+
+    // Small steps in time, or the stiffest blades would fly off.
+    const int parts = (int)ceilf(seconds * 120.0f);
+    const float dt = seconds / parts;
+    for (int part = 0; part < parts; part++) {
+        float way[2] = {};
+        if (walker.here) {
+            const float glide = 1.0f - expf(-25.0f * dt);
+            const float moved[2] = { (walker.feet[0] - walker.at[0]) * glide, (walker.feet[2] - walker.at[2]) * glide };
+            walker.at[0] += moved[0];
+            walker.at[1] += (walker.feet[1] - walker.at[1]) * glide;
+            walker.at[2] += moved[1];
+            const float step = hypotf(moved[0], moved[1]);
+            walker.walked = fmodf(walker.walked + step, 5400.0f);
+            const float run = std::min(step / dt / kRun, 1.0f);
+            walker.run += (run - walker.run) * (1.0f - expf(-10.0f * dt));
+            if (step > 1e-4f) {
+                way[0] = moved[0] / step * walker.run;
+                way[1] = moved[1] / step * walker.run;
+            }
+        }
+        // One leg after the other, a step every 27 units: the push comes in strokes, left and right.
+        const float stride = walker.walked * 3.14159265f / 27.0f;
+        const float stroke = 1.0f - walker.run * 0.35f * (0.5f + 0.5f * cosf(stride * 2.0f));
+        const float leg = sinf(stride) * 5.0f;
+        const float middle[2] = { walker.at[0] - way[1] * leg, walker.at[2] + way[0] * leg };
+        const float reach = walker.width + 13.0f;
+        const float touch = walker.here ? std::clamp(1.0f - (walker.above - 10.0f) / 20.0f, 0.0f, 1.0f) : 0.0f;
+        const float hard = (0.3f + 0.75f * walker.run) * stroke;
+        const int firstX = (int)floorf(walker.at[0] / kCell) - N / 2, firstZ = (int)floorf(walker.at[2] / kCell) - N / 2;
+        for (int z = firstZ; z < firstZ + N; z++) {
+            for (int x = firstX; x < firstX + N; x++) {
+                const size_t i = (size_t)(((z % N) + N) % N) * N + ((x % N) + N) % N;
+                GrassWalker::Spot& spot = walker.spots[i];
+                float* speed = &walker.speeds[i * 2];
+                if (walker.places[i * 2] != x || walker.places[i * 2 + 1] != z) {
+                    walker.places[i * 2] = x;
+                    walker.places[i * 2 + 1] = z;
+                    spot = { { 0.0f, 0.0f }, 0.0f, walker.at[1] };
+                    speed[0] = speed[1] = 0.0f;
+                }
+                const float dx = (x + 0.5f) * kCell - middle[0], dz = (z + 0.5f) * kCell - middle[1];
+                const float away = sqrtf(dx * dx + dz * dz);
+                float held = 0.0f;
+                if (away < reach && touch > 0.0f) {
+                    const float t = std::clamp((reach - away) / (reach * 0.75f), 0.0f, 1.0f);
+                    held = t * t * (3.0f - 2.0f * t) * touch;
+                    spot.ground = walker.at[1];
+                } else if (spot.shake < 1e-3f && fabsf(spot.lean[0]) + fabsf(spot.lean[1]) < 1e-3f) {
+                    spot = { { 0.0f, 0.0f }, 0.0f, spot.ground };
+                    speed[0] = speed[1] = 0.0f;
+                    continue;
+                }
+                // Every spot has its own stiffness, so neighbours drift apart while they swing back.
+                const float own = (float)(Mix((uint32_t)x * 73856093u ^ (uint32_t)z * 19349663u) & 0xFFFF) / 65535.0f;
+                const float stiff = 4.2f + 2.6f * own;
+                const float damp = 2.0f * 0.3f * stiff + 12.0f * held;
+                float side[2] = { dx / (away + 4.0f), dz / (away + 4.0f) };
+                // What he has passed isn't shoved backwards.
+                const float behind = std::min(side[0] * way[0] + side[1] * way[1], 0.0f);
+                side[0] -= behind * way[0];
+                side[1] -= behind * way[1];
+                for (int c = 0; c < 2; c++) {
+                    const float wanted = (side[c] * 1.05f + way[c] * 0.6f) * hard;
+                    speed[c] += (150.0f * held * (wanted - spot.lean[c]) - stiff * stiff * spot.lean[c] - damp * speed[c]) * dt;
+                    spot.lean[c] += speed[c] * dt;
+                }
+                const float fast = std::min(hypotf(speed[0], speed[1]) * 0.22f, 1.0f);
+                spot.shake = std::max(spot.shake * expf(-1.7f * dt), fast);
+            }
+        }
     }
 }
 

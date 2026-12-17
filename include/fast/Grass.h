@@ -67,6 +67,28 @@ struct GrassCell {
     std::vector<GrassCopy> copies; // lowest rank first
 };
 
+// Someone walking through the grass. Around them, the grass is simulated on a grid that stays where it is in the
+// world: every spot leans and swings like a blade with some weight, knocked aside by their legs.
+struct GrassWalker {
+    static constexpr int kCells = 96; // along a side
+    static constexpr float kCell = 5.0f;
+    bool here = false;
+    float feet[3] = {};  // set by the game: on the ground below them
+    float above = 0.0f;  // how far over it they are
+    float width = 12.0f; // from their middle to their side
+    struct Spot {
+        float lean[2]; // x, z: how far over, 1: as far as it goes
+        float shake;   // how much the blades tremble
+        float ground;  // the height of the ground
+    };
+    std::vector<Spot> spots; // row by row along x; empty: nobody has been here. A spot's place repeats every kCells
+    std::vector<float> speeds;       // two for each spot
+    std::vector<int32_t> places;     // two for each spot: which one in the world it is
+    float at[3] = {};                // the feet, gliding along in every drawn frame
+    float run = 0.0f, walked = 0.0f; // 1: running; units so far
+    float clock = 0.0f;              // seconds
+};
+
 struct GrassField {
     uint32_t generation = 0; // changes whenever another field is loaded
     std::vector<GrassVertex> vertices;
@@ -94,6 +116,7 @@ struct GrassField {
     // x, z: the way it blows; strength (0: still); size of the gusts in game units.
     float wind[4] = { 1.0f, 0.0f, 0.0f, 1200.0f };
     float windSpeed = 1.0f;
+    GrassWalker walker;
     float windClock = 0.0f; // set when drawn: GrassFrame::time, so sounds can follow the gusts
     float windShine = 0.0f; // how much passing gusts brighten the grass
 };
@@ -122,6 +145,9 @@ struct GrassFrame {
     float time; // the wind's clock: seconds, sped up or slowed by the wind speed
     std::vector<GrassRange> ranges; // nearest first
 };
+
+// Moves the grass around the walker on by some seconds. For each drawn frame, as the game sets the feet less often.
+void StepWalker(GrassWalker& walker, float seconds);
 
 // What can be seen through a matrix (before any change for the backend's clip space) from frame.eye. Grows what
 // comes into view, and sets the frame's distances.

@@ -578,6 +578,8 @@ uniform vec4 uLight; // w: where the last plant ends
 uniform vec2 uFog;
 uniform vec4 uWind; // x, z: the way it blows; strength; gust size
 uniform float uShine;
+uniform sampler2D uSpots; // GrassWalker::spots
+uniform vec4 uWalker;     // x, z: the middle of them; how wide they are together; seconds
 uniform vec3 uAmbient;
 uniform vec3 uSunDirection[2];
 uniform vec3 uSunColor[2];
@@ -624,6 +626,23 @@ out float vFog;
     vec2 lean = (blow * bend + side * strength * aColor.a * flutter * 0.4) * tall * 0.45;
     p.xz += lean;
     p.y -= dot(lean, lean) / max(2.0 * tall, 1.0); // bends rather than stretches
+    // Brushed by whoever walks through: StepWalker in Grass.cpp says how the grass swings there. Short grass hardly
+    // notices.
+    float whole = tall / max(aHeight, 0.02);
+    float around = 1.0 - smoothstep(0.75, 0.97, distance(aRoot.xz, uWalker.xy) * 2.0 / uWalker.z);
+    if (uWalker.z > 0.0 && whole > 10.0 && around > 0.0) {
+        float other = fract(own * 91.7);
+        vec4 spot = textureLod(uSpots, (aRoot.xz + (vec2(own, other) - 0.5) * 9.0) / uWalker.z, 0.0);
+        float turn = (fract(own * 37.9) - 0.5) * 1.1;
+        vec2 over = mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * spot.xy * (0.7 + 0.6 * other);
+        float tremble = uWalker.w * (11.0 + 7.0 * other) + own * 6.2832;
+        over += vec2(sin(tremble), cos(tremble * 0.83 + 1.0)) * spot.z * 0.1;
+        over *= around * smoothstep(12.0, 26.0, whole) * (1.0 - smoothstep(30.0, 60.0, abs(spot.w - aRoot.y)));
+        float far = length(over);
+        over *= 0.85 / max(far, 0.85) * aHeight; // curved: the tips furthest, the roots not at all
+        p.xz += over * tall;
+        p.y -= tall * (1.0 - sqrt(1.0 - min(dot(over, over), 0.9)));
+    }
     vec4 pos = vec4(p, 1.0);
     gl_Position = uMatrix * pos;
     // Where a front bends the blades over, they catch the light, most at the tips. The rest gets a little darker,
@@ -762,14 +781,14 @@ void main() {
 
 struct GrassGl {
     bool tried = false;
-    GLuint program = 0, vao = 0, vbo = 0;
+    GLuint program = 0, vao = 0, vbo = 0, spots = 0;
     uint32_t generation = 0;
     struct Cell {
         uint32_t stamp;
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -875,6 +894,18 @@ bool InitGrass() {
     sGrass.fogColor = glGetUniformLocation(program, "uFogColor");
     sGrass.wind = glGetUniformLocation(program, "uWind");
     sGrass.time = glGetUniformLocation(program, "uTime");
+    sGrass.walker = glGetUniformLocation(program, "uWalker");
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "uSpots"), 1);
+    glGenTextures(1, &sGrass.spots);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, sGrass.spots);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, GrassWalker::kCells, GrassWalker::kCells, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glActiveTexture(GL_TEXTURE0);
     sGrass.shine = glGetUniformLocation(program, "uShine");
     sGrass.rootBlend = glGetUniformLocation(program, "uRootBlend");
     sGrass.ambient = glGetUniformLocation(program, "uAmbient");
@@ -987,6 +1018,17 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUniform4fv(sGrass.wind, 1, frame.wind);
     glUniform1f(sGrass.time, frame.time);
     glUniform1f(sGrass.shine, field.windShine);
+    const GrassWalker& walker = field.walker;
+    const bool walked = !walker.spots.empty();
+    glUniform4f(sGrass.walker, walker.at[0], walker.at[2], walked ? GrassWalker::kCells * GrassWalker::kCell : 0.0f,
+                walker.clock);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, sGrass.spots);
+    if (walked) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GrassWalker::kCells, GrassWalker::kCells, GL_RGBA, GL_FLOAT,
+                        walker.spots.data());
+    }
+    glActiveTexture(GL_TEXTURE0);
     glUniform3fv(sGrass.ambient, 1, field.ambient);
     glUniform3fv(sGrass.sunDirection, 2, &field.sunDirection[0][0]);
     glUniform3fv(sGrass.sunColor, 2, &field.sunColor[0][0]);

@@ -4943,7 +4943,9 @@ void Interpreter::DrawGrass() {
     static auto sLast = std::chrono::steady_clock::now();
     static double sWindClock = 0.0;
     const auto now = std::chrono::steady_clock::now();
-    sWindClock += std::min(std::chrono::duration<double>(now - sLast).count(), 0.1) * field.windSpeed;
+    const double passed = std::min(std::chrono::duration<double>(now - sLast).count(), 0.1);
+    sWindClock += passed * field.windSpeed;
+    StepWalker(field.walker, (float)passed);
     sLast = now;
     frame.time = field.windClock = (float)fmod(sWindClock, 10000.0);
     SelectGrass(field, matrix, frame);
