@@ -580,6 +580,7 @@ uniform vec4 uWind; // x, z: the way it blows; strength; gust size
 uniform float uShine;
 uniform sampler2D uSpots; // GrassWalker::spots
 uniform vec4 uWalker;     // x, z: the middle of them; how wide they are together; seconds
+uniform vec2 uSwap; // where the simpler shape for far away takes over (0: nowhere); 1 when drawing that one
 uniform vec3 uAmbient;
 uniform vec3 uSunDirection[2];
 uniform vec3 uSunColor[2];
@@ -595,8 +596,13 @@ out float vHeight;
 out vec3 vColor;
 out float vFog;
 )GLSL" GRASS_WIND R"GLSL(void main() {
-    float keep = (uLight.w - distance(aRoot, uEye.xyz)) / (uLight.w - uEye.w);
+    float dist = distance(aRoot, uEye.xyz);
+    float keep = (uLight.w - dist) / (uLight.w - uEye.w);
     float size = clamp((keep - aShape.z) * 8.0, 0.0, 1.0) * aShape.y;
+    // Every plant changes at its own distance, so no line moves across the field.
+    if (uSwap.x > 0.0 && (dist > uSwap.x * (0.85 + 0.3 * fract(aShape.z * 61.7))) != (uSwap.y > 0.5)) {
+        size = 0.0;
+    }
     // Where fewer plants are left, they are wider, so the field looks as full.
     float wide = size * (1.0 + 0.8 * clamp(1.0 - keep, 0.0, 1.0));
     float s = sin(aShape.x), c = cos(aShape.x);
@@ -788,7 +794,7 @@ struct GrassGl {
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -895,6 +901,7 @@ bool InitGrass() {
     sGrass.wind = glGetUniformLocation(program, "uWind");
     sGrass.time = glGetUniformLocation(program, "uTime");
     sGrass.walker = glGetUniformLocation(program, "uWalker");
+    sGrass.swap = glGetUniformLocation(program, "uSwap");
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "uSpots"), 1);
     glGenTextures(1, &sGrass.spots);
@@ -1011,8 +1018,6 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUseProgram(sGrass.program);
     glUniformMatrix4fv(sGrass.matrix, 1, GL_FALSE, &frame.matrix[0][0]);
     glUniform4fv(sGrass.depthRow, 1, frame.depthRow);
-    glUniform4f(sGrass.eye, frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd);
-    glUniform4f(sGrass.light, frame.light[0], frame.light[1], frame.light[2], frame.farEnd);
     glUniform2f(sGrass.fog, frame.fogMul, frame.fogOffset);
     glUniform3fv(sGrass.fogColor, 1, frame.fogColor);
     glUniform4fv(sGrass.wind, 1, frame.wind);
@@ -1038,22 +1043,38 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUniform3f(sGrass.cel, field.celEdge, field.celSoft, field.cel ? 1.0f : 0.0f);
     glUniform1f(sGrass.even, field.evenLight);
     const GrassPlant* shown = nullptr;
+    const GrassShape* used = nullptr;
+    const auto draw = [&](const GrassShape& shape, float swap, bool away, uint32_t copies) {
+        if (&shape != used) {
+            used = &shape;
+            glUniform2f(sGrass.swap, swap, away ? 1.0f : 0.0f);
+            if (shape.picture >= 0) {
+                const GrassPicture& picture = field.pictures[shape.picture];
+                glBindTexture(GL_TEXTURE_2D, sGrass.pictures[shape.picture]);
+                glUniform2f(sGrass.pictureSize, (float)picture.width, (float)picture.height);
+            } else {
+                glUniform2f(sGrass.pictureSize, 0.0f, 0.0f);
+            }
+        }
+        glDrawArraysInstanced(GL_TRIANGLES, (GLint)shape.first, (GLsizei)shape.count, (GLsizei)copies);
+    };
     for (const GrassRange& range : frame.ranges) {
         const GrassCell& cell = field.cells[range.cell];
         const GrassPlant& plant = field.plants[cell.plant];
         if (&plant != shown) {
             shown = &plant;
             glUniform1f(sGrass.rootBlend, plant.rootBlend);
-            if (plant.picture >= 0) {
-                const GrassPicture& picture = field.pictures[plant.picture];
-                glBindTexture(GL_TEXTURE_2D, sGrass.pictures[plant.picture]);
-                glUniform2f(sGrass.pictureSize, (float)picture.width, (float)picture.height);
-            } else {
-                glUniform2f(sGrass.pictureSize, 0.0f, 0.0f);
-            }
+            glUniform4f(sGrass.eye, frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd * plant.further);
+            glUniform4f(sGrass.light, frame.light[0], frame.light[1], frame.light[2], frame.farEnd * plant.further);
         }
         BindGrassCell(range.cell, cell);
-        glDrawArraysInstanced(GL_TRIANGLES, (GLint)plant.first, (GLsizei)plant.count, (GLsizei)range.copies);
+        const float swap = plant.farShape.count > 0 ? plant.farFrom * frame.farScale : 0.0f;
+        if (range.close) {
+            draw(plant.shape, swap, false, range.copies);
+        }
+        if (range.away) {
+            draw(plant.farShape, swap, true, range.copies);
+        }
     }
 }
 
@@ -1082,8 +1103,6 @@ void GfxRenderingAPIOGL::DrawGrassGround(const GrassField& field, const GrassFra
     const auto at = [program](const char* name) { return glGetUniformLocation(program, name); };
     glUniformMatrix4fv(at("uMatrix"), 1, GL_FALSE, &frame.matrix[0][0]);
     glUniform4fv(at("uDepthRow"), 1, frame.depthRow);
-    glUniform4f(at("uEye"), frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd);
-    glUniform4f(at("uLight"), frame.light[0], frame.light[1], frame.light[2], frame.farEnd);
     glUniform2f(at("uFog"), frame.fogMul, frame.fogOffset);
     glUniform3fv(at("uFogColor"), 1, frame.fogColor);
     glUniform4fv(at("uWind"), 1, frame.wind);
@@ -1094,11 +1113,655 @@ void GfxRenderingAPIOGL::DrawGrassGround(const GrassField& field, const GrassFra
     glUniform3f(at("uCel"), field.celEdge, field.celSoft, field.cel ? 1.0f : 0.0f);
     for (size_t i = 0; i < sGrassGround.parts.size(); i++) {
         const GrassPlant& plant = field.plants[i];
+        glUniform4f(at("uEye"), frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd * plant.further);
+        glUniform4f(at("uLight"), frame.light[0], frame.light[1], frame.light[2], frame.farEnd * plant.further);
         const float size = (plant.smallest + plant.largest) * 0.5f;
         const float plants = plant.density / 10000.0f * size * size;
         glUniform3fv(at("uPlant"), 1, plant.color);
         glUniform3f(at("uCover"), plants * plant.side, plants * plant.above, plant.variation);
         glDrawArrays(GL_TRIANGLES, sGrassGround.parts[i].first, sGrassGround.parts[i].count);
+    }
+}
+
+// ---- Water (Water.h) ----
+
+namespace {
+
+const char* kWaterVs = POSTFX_GLSL_VERSION R"GLSL(
+in vec3 aCorner;
+in vec3 aStrip;
+uniform mat4 uMatrix;
+uniform vec4 uDepthRow;
+uniform vec3 uEye;
+uniform vec2 uFog;
+out vec3 vPos;
+out float vFog;
+out vec3 vStrip;
+void main() {
+    vPos = aCorner;
+    vStrip = aStrip;
+    vec4 pos = vec4(mix(aCorner, uEye, 0.0005), 1.0);
+    gl_Position = uMatrix * pos;
+    vFog = clamp(dot(uDepthRow, pos) / max(gl_Position.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kWaterFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec3 vPos;
+in float vFog;
+in vec3 vStrip;
+uniform mat4 uMatrix;
+uniform vec3 uEye;
+uniform vec2 uDepth;
+uniform vec4 uView;   // the viewport
+uniform vec2 uScreen; // the framebuffer
+uniform sampler2D uPicture;
+uniform sampler2D uBehind;
+uniform sampler2D uClear;   // the picture before the game drew its water
+uniform sampler2D uTypical; // the colour of the game's water, on average
+uniform float uPainted;
+uniform float uWash; // 1: drawing what washes up on the sand around it
+uniform float uSolid; // 1: the game hides the ground under it, so nobody knows how deep it is
+uniform float uTropical; // 0 or 1: bright and turquoise, as by a warm beach
+uniform float uWaves;    // 0 or 1: waves wash up the shore
+uniform vec2 uWind;
+uniform float uTime;
+uniform vec4 uLook; // darkness, ripples, reflections, foam
+uniform vec4 uSun;  // its colour; how strongly it glints
+uniform vec3 uToSun;
+uniform vec3 uLight;
+uniform vec3 uZenith;
+uniform vec3 uHorizon;
+out vec4 oColor;
+
+float chance(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+// Smooth random hills, 0..1, and how steep they are.
+vec3 hills(vec2 p) {
+    vec2 i = floor(p), f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0), du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float a = chance(i), b = chance(i + vec2(1.0, 0.0)), c = chance(i + vec2(0.0, 1.0)), d = chance(i + vec2(1.0, 1.0));
+    float k = a - b - c + d;
+    return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * (vec2(b - a, c - a) + k * u.yx));
+}
+// Ripples `size` long running `turn` off the wind. Those too small to see from here are left out.
+vec2 ripple(vec2 at, float size, float turn, float speed, float grain) {
+    float s = sin(turn), c = cos(turn);
+    vec2 along = vec2(uWind.x * c - uWind.y * s, uWind.x * s + uWind.y * c), across = vec2(-along.y, along.x);
+    vec3 h = hills(vec2((dot(at, along) - uTime * speed) / size, dot(at, across) / (size * 2.6)) + turn * 37.0);
+    return (along * h.y + across * h.z / 2.6) * (1.0 - smoothstep(0.25, 0.8, grain / size));
+}
+// Thin, milky foam in soft patches, 0..1.
+float milky(vec2 p) {
+    p += (vec2(hills(p * 0.8).x, hills(p * 0.8 + 31.0).x) - 0.5) * 1.2;
+    float n = hills(p).x * 0.5 + hills(p * 2.1 + 7.0).x * 0.3 + hills(p * 4.6 + 19.0).x * 0.2;
+    return smoothstep(0.46, 0.72, n);
+}
+// How far up the sand wave number n gets there. Every wave is its own size and shape.
+float reach(vec2 at, float n) {
+    vec2 own = vec2(chance(vec2(n, 3.7)), chance(vec2(n, 8.1))) * 60.0;
+    float lumps = hills(at / 85.0 + own).x * 0.6 + hills(at / 34.0 + own.yx).x * 0.4;
+    float size = chance(vec2(n, 5.3));
+    return (2.0 + 13.0 * lumps) * mix(0.3, 1.0, size);
+}
+// One wave after the other: how far up the water is, and how far up the sand is still wet. Each runs up quickly and
+// slides back slowly.
+vec2 waves(vec2 at, float pace, float which) {
+    float t = uTime * pace + hills(vec2(uTime * pace * 0.7, which)).x * 0.9 + hills(at / 420.0 + which).x * 1.6;
+    float n = floor(t), wave = t - n, crest = mix(0.2, 0.4, chance(vec2(n, which)));
+    n += which * 50.0;
+    float up = smoothstep(0.0, crest, wave), now = reach(at, n);
+    return vec2(up * (1.0 - smoothstep(crest, 1.0, wave)) * now,
+                max(up * now, reach(at, n - 1.0) * (1.0 - smoothstep(0.1, 1.0, wave))));
+}
+// How far up the sand the water is right now, in height. Two sets of waves that don't keep time with each other.
+// highest: what is still wet there.
+float swash(vec2 at, out float highest) {
+    float rest = 0.5 + 2.0 * hills(at / 60.0 + uTime * 0.03).x;
+    vec2 a = waves(at, 0.11, 3.0), b = waves(at, 0.071, 11.0);
+    highest = rest + max(a.y, b.y);
+    return rest + max(a.x, b.x);
+}
+// What lies under that much water.
+vec3 throughWater(vec3 under, float deep) {
+    vec3 typical = texture(uTypical, vec2(0.5)).rgb;
+    // Water that isn't blue or green is murky, and stays so: mud, poison.
+    float murky = 1.0 - smoothstep(0.02, 0.10, max(typical.g, typical.b) - typical.r);
+    murky = max(murky, smoothstep(0.0, 0.06, typical.r - typical.g));
+    vec3 through = exp(-deep * (1.0 + 3.0 * murky) * (0.004 + uLook.x * mix(0.05, 0.03, uTropical)) *
+                       mix(vec3(1.25, 0.85, 0.75), vec3(2.6, 0.6, 0.75), uTropical));
+    vec3 color = under * mix(vec3(1.0), typical / max(max(typical.r, max(typical.g, typical.b)), 0.01),
+                                               0.5 * (1.0 - through));
+    float far = 1.0 - exp(-deep * uLook.x * 0.012);
+    vec3 body = mix(vec3(0.42, 0.60, 0.70), mix(vec3(0.35, 1.0, 0.86), vec3(0.12, 0.62, 0.66), far), uTropical);
+    body = mix(body, vec3(0.62), murky * (1.0 - uTropical));
+    return mix(typical * mix(vec3(0.8), body, min(uLook.x * 1.6, 1.0)), color, through);
+}
+vec3 white() {
+    return min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75), vec3(1.0));
+}
+// shallow: how deep it is with the swash; straight: without.
+float foam(vec2 at, float shallow, float straight, float level, float grain) {
+    float size = uLook.w * 2.0 * mix(0.14, 1.0, level);
+    float lumps = hills(at / 24.0 + uWind * uTime * 0.05).x * 0.6 + hills(at / 8.5 - uWind * uTime * 0.07).x * 0.4;
+    // A ragged front, thick here and thin there.
+    float front = 1.0 - smoothstep(0.35, 1.0, shallow / max(size * (0.5 + 8.0 * lumps * lumps), 0.01));
+    float there = clamp(1.0 - straight / (26.0 * size + 0.01), 0.0, 1.0) * level;
+    float patches = there > 0.01 ? milky(at / 48.0 + uWind * uTime * 0.05) * smoothstep(0.0, 0.7, there) : 0.0;
+    return max(front * 0.8, patches * 0.34) * smoothstep(0.0, 0.7, shallow) * (1.0 - smoothstep(6.0, 16.0, grain));
+}
+// How far away what's drawn there is, along the view.
+float behind(vec2 uv) {
+    float d = texture(uBehind, uv).r;
+    return d > 0.99999 ? 1e6 : uDepth.y / min(d * 2.0 - 1.0 - uDepth.x, -1e-9);
+}
+vec3 onScreen(vec3 p) { // where, and how far away
+    vec4 clip = uMatrix * vec4(p, 1.0);
+    return vec3((uView.xy + (clip.xy / clip.w * 0.5 + 0.5) * uView.zw) / uScreen, clip.w);
+}
+float inside(vec2 uv) { // 0 at the edge of the screen
+    vec2 edge = min(uv, 1.0 - uv);
+    return smoothstep(0.0, 0.08, min(edge.x, edge.y));
+}
+
+// What the water mirrors in direction r. a: whether that's scenery, which hides the sun.
+vec4 mirrored(vec3 from, vec3 r) {
+    vec3 sky = mix(uHorizon, uZenith, sqrt(clamp(r.y, 0.0, 1.0)));
+    vec4 far = uMatrix * vec4(r, 0.0);
+    if (far.w > 0.001) {
+        vec2 uv = (uView.xy + (far.xy / far.w * 0.5 + 0.5) * uView.zw) / uScreen;
+        if (behind(uv) > 1e5) {
+            sky = mix(sky, texture(uPicture, uv).rgb, inside(uv));
+        }
+    }
+    float before = 0.0, at = 8.0;
+    for (int i = 0; i < 26; i++) {
+        vec3 q = onScreen(from + r * at);
+        if (q.z < 1.0 || inside(q.xy) <= 0.0) {
+            break;
+        }
+        float there = behind(q.xy);
+        if (there < q.z && q.z - there < (at - before) * 1.5 + 12.0) {
+            float near = before, beyond = at;
+            for (int k = 0; k < 5; k++) {
+                float middle = (near + beyond) * 0.5;
+                q = onScreen(from + r * middle);
+                if (behind(q.xy) < q.z) {
+                    beyond = middle;
+                } else {
+                    near = middle;
+                }
+            }
+            q = onScreen(from + r * beyond);
+            float sure = inside(q.xy);
+            return vec4(mix(sky, texture(uPicture, q.xy).rgb, sure), sure);
+        }
+        before = at;
+        at *= 1.28;
+    }
+    return vec4(sky, 0.0);
+}
+
+void main() {
+    if (uEye.y < vPos.y) {
+        discard; // seen from below, the game's own water stays
+    }
+    vec2 here = gl_FragCoord.xy / uScreen;
+    vec3 picture = texture(uPicture, here).rgb;
+    vec3 clear = texture(uClear, here).rgb;
+    float away = 1.0 / gl_FragCoord.w;
+    float bottom = behind(here);
+    vec3 look = uEye - vPos;
+    look /= max(length(look), 0.001);
+
+    vec3 ground = mix(uEye, vPos, bottom / away);
+    vec2 at = uWash > 0.5 ? ground.xz : vPos.xz;
+    float grain = sqrt(length(dFdx(at)) * length(dFdy(at)));
+    vec3 facing = cross(dFdx(ground), dFdy(ground));
+    float up = abs(facing.y) / max(length(facing), 0.0001);
+    float level = smoothstep(0.3, 0.8, up); // 0: a wall, a post, someone wading
+    // 0: a level floor. A pool with one is shallow all over, but has no beach.
+    float beach = smoothstep(0.015, 0.06, sqrt(max(1.0 - up * up, 0.0)) / max(up, 0.01));
+    float under = vPos.y - ground.y;
+    float highest = 0.0, risen = 0.0;
+    if (under < 30.0 && uSolid < 0.5 && uWaves > 0.5) {
+        risen = swash(at, highest) * level * beach;
+    }
+    float shallow = under + risen * (1.0 - smoothstep(0.0, 30.0, under));
+    float straight = max(under, 0.0) * mix(12.0, 1.0, beach);
+    shallow = max(shallow, 0.0) * mix(12.0, 1.0, beach) + min(shallow, 0.0);
+
+    if (uWash > 0.5) {
+        // Where the sand is higher than the water: only what washes up.
+        highest *= level * beach;
+        // It reaches just into the water, so no dry line is left between the two.
+        if (under > 0.4 || under + highest <= 0.0 || highest < 0.01) {
+            discard;
+        }
+        // Soft at the sides and ends of the strip it's drawn on, where the next one takes over.
+        float edges = (1.0 - smoothstep(0.6, 1.0, abs(vStrip.x))) * smoothstep(-220.0, -90.0, vStrip.y) *
+                      (1.0 - smoothstep(vStrip.z + 90.0, vStrip.z + 220.0, vStrip.y));
+        float wet = 1.0 - 0.13 * smoothstep(0.0, 2.0, under + highest);
+        vec3 film = throughWater(clear, max(shallow, 0.0)) * wet;
+        if (shallow > 0.0) {
+            vec3 sheen = mix(uHorizon, uZenith, 0.4);
+            film = mix(film, sheen, uLook.z * 0.4 * pow(1.0 - clamp(look.y, 0.0, 1.0), 3.0) * smoothstep(0.0, 2.0, shallow) *
+                                       smoothstep(0.0, 4.0, -under));
+            film = mix(film, white(), foam(at, shallow, 0.0, level, grain));
+        }
+        oColor = vec4(mix(picture, film, 1.0 - vFog), edges);
+        return;
+    }
+    vec2 slope = ripple(at, 150.0, 0.3, 30.0, grain) * 0.5 + ripple(at, 64.0, -0.45, 24.0, grain) * 0.8 +
+                 ripple(at, 31.0, 0.6, 17.0, grain) * 0.9 + ripple(at, 13.0, -0.8, 11.0, grain) * 0.7;
+    slope *= uLook.y * 0.24;
+    vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
+
+    // The ground under it, shifted by the ripples.
+    vec2 uv = here;
+    float deep = vPos.y - mix(uEye.y, vPos.y, bottom / away);
+    vec3 bent = onScreen(vPos + vec3(normal.x, 0.0, normal.z) * clamp(deep, 0.0, 60.0) * 1.2);
+    float bentBottom = behind(bent.xy);
+    if (inside(bent.xy) > 0.0 && bentBottom > away && uSolid < 0.5) {
+        uv = bent.xy;
+        deep = vPos.y - mix(uEye.y, vPos.y, bentBottom / away);
+    }
+    deep = mix(clamp(deep + max(shallow, 0.0) - max(under, 0.0) * mix(12.0, 1.0, beach), 0.0, 3000.0), 150.0, uSolid);
+    vec3 color = throughWater(texture(uClear, uv).rgb, deep);
+    color = mix(color, picture, uPainted);
+
+    vec3 r = reflect(-look, normal);
+    r = normalize(vec3(r.x, max(r.y, 0.02), r.z));
+    vec4 mirror = mirrored(vPos, r);
+    float shows = 0.04 + 0.96 * pow(1.0 - clamp(dot(look, normal), 0.0, 1.0), 3.5);
+    shows *= uLook.z * 1.6 * max(smoothstep(0.0, 25.0, under), uSolid);
+    color = mix(color, mirror.rgb, clamp(shows, 0.0, 0.95));
+
+    // Sparkles with a crisp edge, in a soft shine. The smallest ripples only matter here: they break the sun up.
+    vec2 fine = (ripple(at, 8.5, 1.1, 10.0, grain) + ripple(at, 4.7, -0.2, 8.0, grain)) * uLook.y * 0.3;
+    vec3 rough = reflect(-look, normalize(normal + vec3(-fine.x, 0.0, -fine.y)));
+    float sun = max(dot(r, uToSun), 0.0);
+    float sparkle = smoothstep(0.988, 0.992, dot(rough, uToSun)) + pow(sun, 40.0) * 0.1;
+    color += mix(uSun.rgb, vec3(dot(uSun.rgb, vec3(0.34))), 0.3) * uSun.a * sparkle * (1.0 - mirror.a) *
+             smoothstep(0.0, 0.12, uToSun.y) * max(smoothstep(0.0, 10.0, under), uSolid);
+
+    color *= mix(0.87 + 0.13 * smoothstep(0.0, 30.0, under), 1.0, uSolid);
+    if (uSolid < 0.5) {
+        color = mix(color, white(), foam(at, shallow, straight, level, grain));
+    }
+    oColor = vec4(mix(picture, color, 1.0 - vFog), 1.0);
+}
+)GLSL";
+
+const char* kWaterTypicalFs = POSTFX_GLSL_VERSION R"GLSL(
+in float vFog;
+uniform sampler2D uPicture;
+uniform sampler2D uClear;
+uniform float uSolid;
+out vec4 oColor;
+void main() {
+    vec2 uv = gl_FragCoord.xy / 64.0;
+    vec3 water = texture(uPicture, uv).rgb;
+    float counts = max(smoothstep(0.03, 0.15, distance(water, texture(uClear, uv).rgb)), uSolid) * step(vFog, 0.5);
+    oColor = vec4(water * counts, counts);
+}
+)GLSL";
+
+const char* kWaterSmoothFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec2 vUv;
+uniform sampler2D uPicture;
+uniform float uPass;
+out vec4 oColor;
+void main() {
+    vec4 all = textureLod(uPicture, vec2(0.5), 6.0);
+    oColor = vec4(all.rgb / max(all.a, 0.0001), all.a > 0.002 ? uPass : 0.0);
+}
+)GLSL";
+
+struct WaterGl {
+    bool tried = false;
+    GLuint program = 0, vao = 0, vbo = 0;
+    GLuint typicalProgram = 0, smoothProgram = 0;
+    GLuint clear = 0;             // the picture without water
+    GLuint few = 0, typical = 0;  // the water in 64 x 64 points, and its average colour over the last moments
+    int width = 0, height = 0;
+    unsigned int frame = 0;
+};
+WaterGl sWater;
+
+GLuint LinkWater(const char* vertex, const char* fragment) {
+    const GLuint vs = Compile(GL_VERTEX_SHADER, vertex), fs = Compile(GL_FRAGMENT_SHADER, fragment);
+    if (vs == 0 || fs == 0) {
+        return 0;
+    }
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glBindAttribLocation(program, 0, "aCorner");
+    glBindAttribLocation(program, 1, "aStrip");
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    return ok ? program : 0;
+}
+
+bool InitWater() {
+    sWater.tried = true;
+    sWater.typicalProgram = LinkWater(kWaterVs, kWaterTypicalFs);
+    sWater.smoothProgram = LinkWater(kPostFxVs, kWaterSmoothFs);
+    const GLuint program = LinkWater(kWaterVs, kWaterFs);
+    if (program == 0 || sWater.typicalProgram == 0 || sWater.smoothProgram == 0) {
+        return false;
+    }
+    glGenVertexArrays(1, &sWater.vao);
+    glGenBuffers(1, &sWater.vbo);
+    glBindVertexArray(sWater.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, sWater.vbo);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(WaterFrame::Corner), nullptr);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(WaterFrame::Corner),
+                          (const void*)offsetof(WaterFrame::Corner, strip));
+    glEnableVertexAttribArray(1);
+    glActiveTexture(GL_TEXTURE0);
+    for (GLuint* tex : { &sWater.few, &sWater.typical }) {
+        const int size = tex == &sWater.few ? 64 : 1;
+        glGenTextures(1, tex);
+        glBindTexture(GL_TEXTURE_2D, *tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, size, size, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, size > 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    glUseProgram(program);
+    const char* names[4] = { "uPicture", "uBehind", "uClear", "uTypical" };
+    for (int i = 0; i < 4; i++) {
+        glUniform1i(glGetUniformLocation(program, names[i]), i);
+    }
+    glUseProgram(sWater.typicalProgram);
+    glUniform1i(glGetUniformLocation(sWater.typicalProgram, "uClear"), 2);
+    sWater.program = program;
+    return true;
+}
+
+// The colour of the game's water. It changes slowly, so the Artist Hub's doesn't flicker as the camera turns.
+void FindTypicalWater(const WaterFrame& frame) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindFramebuffer(GL_FRAMEBUFFER, sFx.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sWater.few, 0);
+    glViewport(0, 0, 64, 64);
+    const GLfloat none[4] = {};
+    glClearBufferfv(GL_COLOR, 0, none);
+    glUseProgram(sWater.typicalProgram);
+    glUniformMatrix4fv(glGetUniformLocation(sWater.typicalProgram, "uMatrix"), 1, GL_FALSE, &frame.matrix[0][0]);
+    glUniform4fv(glGetUniformLocation(sWater.typicalProgram, "uDepthRow"), 1, frame.depthRow);
+    glUniform3fv(glGetUniformLocation(sWater.typicalProgram, "uEye"), 1, frame.eye);
+    glUniform2f(glGetUniformLocation(sWater.typicalProgram, "uFog"), frame.fogMul, frame.fogOffset);
+    glUniform1f(glGetUniformLocation(sWater.typicalProgram, "uSolid"), frame.solid ? 1.0f : 0.0f);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, sWater.clear);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, sFx.picture);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.corners.size());
+    glBindTexture(GL_TEXTURE_2D, sWater.few);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sWater.typical, 0);
+    glViewport(0, 0, 1, 1);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(sWater.smoothProgram);
+    // Right away when water comes into view again after a while, such as in a new place.
+    const unsigned int now = GetPostFxSettings().worldFrame;
+    glUniform1f(glGetUniformLocation(sWater.smoothProgram, "uPass"), now - sWater.frame > 10 ? 1.0f : 0.04f);
+    sWater.frame = now;
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
+}
+
+} // namespace
+
+bool GfxRenderingAPIOGL::PrepareWater(int fbId, bool first) {
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    if (fb.fbo == 0 || !fb.has_depth_buffer || fb.msaa_level > 1 || (sWater.tried && sWater.program == 0) || !Ready()) {
+        return false;
+    }
+    const SavedState saved;
+    const int w = (int)fb.width, h = (int)fb.height;
+    if (first) {
+        CopyDepth(fb.fbo, w, h);
+    }
+    if (sWater.width != w || sWater.height != h) {
+        MakeTexture(sWater.clear, w, h);
+        sWater.width = w;
+        sWater.height = h;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sFx.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sWater.clear, 0);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    return true;
+}
+
+void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) {
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    GLint view[4];
+    glGetIntegerv(GL_VIEWPORT, view);
+    const SavedState saved;
+    if (!sWater.tried && !InitWater()) {
+        fprintf(stderr, "[effects] water disabled: setup failed\n");
+        return;
+    }
+    CopyPicture(fb.fbo, (int)fb.width, (int)fb.height);
+    glBindVertexArray(sWater.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, sWater.vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(frame.corners.size() * sizeof(WaterFrame::Corner)), frame.corners.data(),
+                 GL_STREAM_DRAW);
+    FindTypicalWater(frame);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
+    glViewport(view[0], view[1], view[2], view[3]);
+    glEnable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_LEQUAL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, sFx.picture);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, sFx.depth);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, sWater.clear);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, sWater.typical);
+    const GLuint program = sWater.program;
+    glUseProgram(program);
+    const auto at = [program](const char* name) { return glGetUniformLocation(program, name); };
+    glUniformMatrix4fv(at("uMatrix"), 1, GL_FALSE, &frame.matrix[0][0]);
+    glUniform4fv(at("uDepthRow"), 1, frame.depthRow);
+    glUniform3fv(at("uEye"), 1, frame.eye);
+    glUniform2f(at("uFog"), frame.fogMul, frame.fogOffset);
+    glUniform2fv(at("uDepth"), 1, frame.depth);
+    glUniform4f(at("uView"), (float)view[0], (float)view[1], (float)view[2], (float)view[3]);
+    glUniform2f(at("uScreen"), (float)fb.width, (float)fb.height);
+    glUniform2fv(at("uWind"), 1, field.wind);
+    glUniform1f(at("uTime"), frame.time);
+    glUniform1f(at("uPainted"), field.painted);
+    glUniform1f(at("uSolid"), frame.solid ? 1.0f : 0.0f);
+    glUniform1f(at("uTropical"), field.tropical ? 1.0f : 0.0f);
+    glUniform1f(at("uWaves"), field.waves ? 1.0f : 0.0f);
+    glUniform4f(at("uLook"), field.darkness, field.ripples, field.reflections, field.foam);
+    glUniform4f(at("uSun"), field.sun[0], field.sun[1], field.sun[2], field.glints * 2.0f);
+    glUniform3fv(at("uToSun"), 1, field.toSun);
+    glUniform3fv(at("uLight"), 1, field.light);
+    glUniform3fv(at("uZenith"), 1, field.zenith);
+    glUniform3fv(at("uHorizon"), 1, field.horizon);
+    glUniform1f(at("uWash"), 0.0f);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.corners.size());
+    if (!frame.shore.empty()) {
+        glUniform1f(at("uWash"), 1.0f);
+        glDisable(GL_DEPTH_TEST); // the sand in front of it is what it washes over
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(frame.shore.size() * sizeof(WaterFrame::Corner)), frame.shore.data(),
+                     GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.shore.size());
+    }
+}
+
+namespace {
+
+// Drawn on the far side of a box around the mist, so it also works from within.
+const char* kMistFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec3 vPos;
+in float vFog;
+uniform vec3 uEye;
+uniform vec2 uDepth;
+uniform vec2 uScreen;
+uniform sampler2D uBehind;
+uniform vec3 uLeast, uMost;
+uniform float uRound;
+uniform float uThick;
+uniform vec3 uColor;
+uniform vec2 uWind;
+uniform float uTime;
+out vec4 oColor;
+
+float chance(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+float hills(vec2 p) {
+    vec2 i = floor(p), f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return mix(mix(chance(i), chance(i + vec2(1.0, 0.0)), u.x),
+               mix(chance(i + vec2(0.0, 1.0)), chance(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+// Clouds, 0..1, that change shape while they drift.
+float clouds(vec3 p, float size) {
+    vec2 at = p.xz / size + p.y / size * vec2(0.8, -0.6) - uWind * uTime * 14.0 / size;
+    at += (vec2(hills(at * 0.6 + uTime * 0.021), hills(at * 0.6 + 40.0 - uTime * 0.017)) - 0.5) * 1.1;
+    return hills(at) * 0.55 + hills(at * 2.3 + 11.0 + uTime * 0.03) * 0.3 + hills(at * 4.9 - uTime * 0.05) * 0.15;
+}
+float thick(vec3 p) {
+    if (uRound > 0.5) {
+        vec2 from = (p.xz - (uLeast.xz + uMost.xz) * 0.5) / ((uMost.xz - uLeast.xz) * 0.5);
+        float h = (p.y - uLeast.y) / (uMost.y - uLeast.y), n = clouds(p, 260.0);
+        float r = length(from) + (0.5 - n) * 0.5;
+        return (1.0 - smoothstep(0.35, 0.95, r)) * (1.0 - smoothstep(0.1, 0.95, h + (0.5 - n) * 0.7)) *
+               smoothstep(0.2, 0.7, n);
+    }
+    vec2 in2 = min(p.xz - uLeast.xz, uMost.xz - p.xz);
+    float n = clouds(vec3(p.x, p.y * 0.5, p.z), 210.0);
+    float top = (uMost.y - uLeast.y) * smoothstep(0.25, 0.8, n);
+    return smoothstep(0.0, 80.0, min(in2.x, in2.y)) * (1.0 - smoothstep(top * 0.2, top + 1.0, p.y - uLeast.y)) *
+           smoothstep(0.22, 0.62, n) * (1.0 - smoothstep(1300.0, 2300.0, length(p - uEye)));
+}
+
+void main() {
+    if (uRound < 0.5 && uEye.y < uLeast.y) {
+        discard; // under water
+    }
+    vec3 ray = vPos - uEye; // 1: the side of the box this was drawn on
+    vec3 safe = mix(ray, vec3(1e-4), lessThan(abs(ray), vec3(1e-4)));
+    vec3 a = (uLeast - uEye) / safe, b = (uMost - uEye) / safe;
+    vec3 near = min(a, b), far = max(a, b);
+    float from = max(max(near.x, max(near.y, near.z)), 0.0), to = min(far.x, min(far.y, far.z));
+    if (to <= from || 1.0 < (from + to) * 0.5) {
+        discard;
+    }
+    float d = texture(uBehind, gl_FragCoord.xy / uScreen).r;
+    float bottom = d > 0.99999 ? 1e6 : uDepth.y / min(d * 2.0 - 1.0 - uDepth.x, -1e-9);
+    to = min(to, bottom * gl_FragCoord.w);
+    if (to <= from) {
+        discard;
+    }
+    const int steps = 18;
+    float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float part = (to - from) / float(steps), all = 0.0;
+    for (int i = 0; i < steps; i++) {
+        all += thick(uEye + ray * (from + part * (float(i) + jitter)));
+    }
+    float shows = 1.0 - exp(-all * part * length(ray) * uThick);
+    oColor = vec4(uColor, shows * 0.8);
+}
+)GLSL";
+
+GLuint sMistProgram = 0;
+bool sMistTried = false;
+
+} // namespace
+
+void GfxRenderingAPIOGL::DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
+                                  const WaterFrame& frame) {
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    if (fb.fbo == 0 || !fb.has_depth_buffer || fb.msaa_level > 1 || !Ready()) {
+        return;
+    }
+    GLint view[4];
+    glGetIntegerv(GL_VIEWPORT, view);
+    const SavedState saved;
+    if ((!sWater.tried && !InitWater()) || sWater.vao == 0) {
+        return;
+    }
+    if (!sMistTried) {
+        sMistTried = true;
+        sMistProgram = LinkWater(kWaterVs, kMistFs);
+    }
+    if (sMistProgram == 0) {
+        return;
+    }
+    CopyDepth(fb.fbo, (int)fb.width, (int)fb.height);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
+    glViewport(view[0], view[1], view[2], view[3]);
+    glEnable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, sFx.depth);
+    glBindVertexArray(sWater.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, sWater.vbo);
+    glUseProgram(sMistProgram);
+    const auto at = [](const char* name) { return glGetUniformLocation(sMistProgram, name); };
+    glUniform1i(at("uBehind"), 0);
+    glUniformMatrix4fv(at("uMatrix"), 1, GL_FALSE, &frame.matrix[0][0]);
+    glUniform4fv(at("uDepthRow"), 1, frame.depthRow);
+    glUniform3fv(at("uEye"), 1, frame.eye);
+    glUniform2f(at("uFog"), frame.fogMul, frame.fogOffset);
+    glUniform2fv(at("uDepth"), 1, frame.depth);
+    glUniform2f(at("uScreen"), (float)fb.width, (float)fb.height);
+    glUniform2fv(at("uWind"), 1, field.wind);
+    glUniform1f(at("uTime"), frame.time);
+    for (const MistBank& bank : banks) {
+        // Only the part near the camera: a lake can be larger than the camera sees.
+        const float reach = bank.round ? 1e6f : 2400.0f;
+        const float least[3] = { std::max(bank.left, frame.eye[0] - reach), bank.bottom,
+                                 std::max(bank.back, frame.eye[2] - reach) };
+        const float most[3] = { std::min(bank.right, frame.eye[0] + reach), bank.top,
+                                std::min(bank.front, frame.eye[2] + reach) };
+        if (least[0] >= most[0] || least[2] >= most[2]) {
+            continue;
+        }
+        static const uint8_t kBox[36] = { 0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4,
+                                          2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 3, 7, 1, 7, 5 };
+        WaterFrame::Corner box[36];
+        for (int i = 0; i < 36; i++) {
+            for (int c = 0; c < 3; c++) {
+                box[i].pos[c] = (kBox[i] >> c) & 1 ? most[c] : least[c];
+            }
+        }
+        glBufferData(GL_ARRAY_BUFFER, sizeof(box), box, GL_STREAM_DRAW);
+        glUniform3fv(at("uLeast"), 1, least);
+        glUniform3fv(at("uMost"), 1, most);
+        glUniform1f(at("uRound"), bank.round ? 1.0f : 0.0f);
+        glUniform1f(at("uThick"), bank.thick);
+        glUniform3fv(at("uColor"), 1, bank.color);
+        glDrawArrays(GL_TRIANGLES, 0, 36);
     }
 }
 

@@ -35,11 +35,19 @@ struct GrassPicture {
     std::vector<uint8_t> rgba;
 };
 
-struct GrassPlant {
+struct GrassShape {
     uint32_t first, count; // in `vertices`
     int32_t picture;       // in `pictures`, or -1
+};
+
+struct GrassPlant {
+    GrassShape shape;
+    GrassShape farShape; // the simpler one drawn far away; count 0: none
+    float farFrom;       // how far away that is, about: each plant has its own distance (kGrassVs)
+    float further;       // how many times further than usual it grows
     float rootBlend;       // how far up the ground's colour fades out; 0: none
     float density, smallest, largest, variation;
+    float heightVariation; // 0: as the height is painted, 1: anything from the smallest to the largest
     uint32_t seed;
     float reach, top; // how far its corners are from its root, sideways and up
     // What it looks like from afar: its colour, and how much it covers seen from the side and from above, at size 1.
@@ -131,12 +139,14 @@ void GrowGrass(GrassField& field, GrassCell& cell);
 
 struct GrassRange {
     uint32_t cell, copies; // the first ones of a cell
+    bool close, away;      // some of them are near enough for the plant itself, some are far away
 };
 
 struct GrassFrame {
     float matrix[4][4]; // clip = (pos, 1) * matrix, ready for the backend's clip space
     float eye[3];
-    float nearEnd, farEnd;
+    float nearEnd, farEnd; // times GrassPlant::further
+    float farScale;        // what GrassPlant::farFrom is multiplied with
     float light[3];
     float fogColor[3];
     float fogMul, fogOffset; // fog = game depth / w * fogMul + fogOffset, 0..1

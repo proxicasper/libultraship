@@ -1935,7 +1935,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             }
         }
 
-        if (mCollectCasters) {
+        if (mCollectCasters || mFindWater) {
             if (skin == nullptr && blends == nullptr) {
                 const auto& mtx = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
                 for (int c = 0; c < 3; c++) {
@@ -2316,6 +2316,24 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         for (const LoadedVertex* vertex : v_arr) {
             mCasters.solidVertices.push_back(
                 { { vertex->casterPos[0], vertex->casterPos[1], vertex->casterPos[2] }, { 0.0f, 0.0f } });
+        }
+    }
+    if (mFindWater && !is_rect) {
+        if ((v1->clip_rej & v2->clip_rej & v3->clip_rej) != 0) {
+            return;
+        }
+        // What's see-through is drawn in order, so the water is laid over the game's before anything else follows,
+        // such as a waterfall in front of it. Each time costs two copies of the picture; a few are enough.
+        if (IsWater({ v1, v2, v3 })) {
+            if (mWater.corners.empty() && !mWater.solid) {
+                Flush();
+                mFindWater = mRapi->PrepareWater(mGameFb, mWaterLayers == 0);
+            }
+            for (const LoadedVertex* corner : v_arr) {
+                mWater.corners.push_back({ { corner->casterPos[0], corner->casterPos[1], corner->casterPos[2] } });
+            }
+        } else if (!mWater.solid && !mWater.corners.empty() && mWaterLayers < 3) {
+            DrawWater();
         }
     }
     bool hidden = false;
@@ -4983,6 +5001,122 @@ void Interpreter::DrawGrassGround() {
     mGrassGround = false;
 }
 
+void Interpreter::FindWater(bool solid) {
+    if (!solid && mWater.solid) {
+        // Everything solid is on screen: lay it over the water among it first.
+        if (!mWater.corners.empty()) {
+            Flush();
+            if (mRapi->PrepareWater(mGameFb, true)) {
+                DrawWater();
+            }
+        }
+    }
+    mWater.corners.clear();
+    mWater.solid = solid;
+    mWaterLayers = 0;
+    mFindWater = mRendersToFb && !mFbActive && !GetWaterField().areas.empty();
+}
+
+// A level triangle of the scenery, just where the scene says there's water.
+bool Interpreter::IsWater(const LoadedVertex* const (&corners)[3]) const {
+    const float y = corners[0]->casterPos[1];
+    if ((mRsp->extra_geometry_mode & G_EX_SCENERY) == 0 || fabsf(corners[1]->casterPos[1] - y) > 1.0f ||
+        fabsf(corners[2]->casterPos[1] - y) > 1.0f) {
+        return false;
+    }
+    const float x = (corners[0]->casterPos[0] + corners[1]->casterPos[0] + corners[2]->casterPos[0]) / 3.0f;
+    const float z = (corners[0]->casterPos[2] + corners[1]->casterPos[2] + corners[2]->casterPos[2]) / 3.0f;
+    for (const WaterArea& area : GetWaterField().areas) {
+        // Some surfaces are drawn a little above the water's height (Zora Cape's shallows, Deku Palace's moat).
+        if (y - area.surface > -2.5f && y - area.surface < 15.0f && x > area.left - 50.0f && x < area.right + 50.0f &&
+            z > area.back - 50.0f && z < area.front + 50.0f) {
+            for (const WaterField::Floor& floor : GetWaterField().floors) {
+                int left = 0, right = 0;
+                for (int i = 0; i < 3 && mWater.solid; i++) {
+                    const int k = (i + 1) % 3;
+                    const float side = (floor.x[k] - floor.x[i]) * (z - floor.z[i]) -
+                                       (floor.z[k] - floor.z[i]) * (x - floor.x[i]);
+                    left += side >= 0.0f;
+                    right += side <= 0.0f;
+                }
+                if (left == 3 || right == 3) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// Where the camera is, and the viewport in use, for drawing in the world.
+bool Interpreter::SetView(WaterFrame& frame) {
+    double eye[4];
+    EyeInModelSpace(mRsp->P_matrix, eye);
+    if (fabs(eye[3]) < 1e-12) {
+        return false;
+    }
+    float matrix[4][4];
+    memcpy(matrix, mRsp->P_matrix, sizeof(matrix));
+    float along = 0.0f, length = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        frame.eye[c] = (float)(eye[c] / eye[3]);
+        along += matrix[c][2] * matrix[c][3];
+        length += matrix[c][3] * matrix[c][3];
+    }
+    frame.depth[0] = along / std::max(length, 1e-12f);
+    frame.depth[1] = matrix[3][2] - frame.depth[0] * matrix[3][3];
+    const GfxClipParameters clip = mRapi->GetClipParameters();
+    for (int r = 0; r < 4; r++) {
+        matrix[r][0] = AdjXForAspectRatio(matrix[r][0]);
+        frame.depthRow[r] = matrix[r][2];
+        if (clip.z_is_from_0_to_1) {
+            matrix[r][2] = (matrix[r][2] + matrix[r][3]) / 2.0f;
+        }
+        if (clip.invertY) {
+            matrix[r][1] = -matrix[r][1];
+        }
+    }
+    memcpy(frame.matrix, matrix, sizeof(matrix));
+    frame.fogColor[0] = mRdp->fog_color.r / 255.0f;
+    frame.fogColor[1] = mRdp->fog_color.g / 255.0f;
+    frame.fogColor[2] = mRdp->fog_color.b / 255.0f;
+    frame.fogMul = mRsp->fog_mul / 255.0f;
+    frame.fogOffset = mRsp->fog_offset / 255.0f;
+    static const auto sStart = std::chrono::steady_clock::now();
+    frame.time = fmodf(std::chrono::duration<float>(std::chrono::steady_clock::now() - sStart).count(), 10000.0f);
+    mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
+    mRenderingState.viewport = mRdp->viewport;
+    mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
+    mRenderingState.scissor = mRdp->scissor;
+    return true;
+}
+
+void Interpreter::DrawWater() {
+    if (mWater.corners.empty() || mFbActive) {
+        return;
+    }
+    Flush();
+    if (!SetView(mWater)) {
+        return;
+    }
+    mWaterLayers++;
+    FindShore(mWater);
+    mRapi->DrawWater(mGameFb, GetWaterField(), mWater);
+    mWater.corners.clear();
+}
+
+void Interpreter::DrawMist() {
+    if (GetMist().empty() || !mRendersToFb || mFbActive) {
+        return;
+    }
+    Flush();
+    WaterFrame frame;
+    if (SetView(frame)) {
+        mRapi->DrawMist(mGameFb, GetMist(), GetWaterField(), frame);
+    }
+}
+
 // The sky snapshot is copied right after the skybox is drawn, so the matrix in use is the
 // camera of this drawn frame (already interpolated). The effects draw their sky with it.
 void Interpreter::CaptureSkyCamera(const float viewProjection[4][4]) {
@@ -5053,6 +5187,15 @@ bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
         gfx->DrawShadows();
     } else if (what == G_SUNSHADOWS_GRASS_GROUND) {
         gfx->DrawGrassGround();
+    } else if (what == G_SUNSHADOWS_WATER_FIND) {
+        gfx->FindWater(false);
+    } else if (what == G_SUNSHADOWS_WATER_FIND_SOLID) {
+        gfx->FindWater(true);
+    } else if (what == G_SUNSHADOWS_WATER) {
+        gfx->DrawWater();
+        gfx->mFindWater = false;
+    } else if (what == G_SUNSHADOWS_MIST) {
+        gfx->DrawMist();
     } else if (what == G_SUNSHADOWS_GRASS) {
         gfx->DrawGrass();
     } else {

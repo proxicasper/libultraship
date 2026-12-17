@@ -6,6 +6,7 @@
 #include <set>
 #include "imconfig.h"
 #include "fast/Grass.h"
+#include "fast/Water.h"
 #include "fast/PostFx.h"
 
 namespace Fast {
@@ -102,6 +103,18 @@ class GfxRenderingAPI {
     }
     // Artist Hub: over the ground it grows on, the grass's colour where plants are left out, and its shade.
     virtual void DrawGrassGround(const GrassField& field, const GrassFrame& frame) {
+    }
+    // Artist Hub: keeps a copy of framebuffer fbId before its water is drawn, with its depth the first time in a
+    // picture. False when it can't, e.g. with MSAA.
+    virtual bool PrepareWater(int fbId, bool first) {
+        return false;
+    }
+    // Artist Hub: draws over the water in framebuffer fbId, in the viewport and scissor in use.
+    virtual void DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) {
+    }
+    // Artist Hub: the same for mist, over everything drawn so far.
+    virtual void DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
+                          const WaterFrame& frame) {
     }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;

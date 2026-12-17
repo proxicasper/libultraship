@@ -108,6 +108,10 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
     void DrawGrass(const GrassField& field, const GrassFrame& frame) override;
     void DrawGrassGround(const GrassField& field, const GrassFrame& frame) override;
+    bool PrepareWater(int fbId, bool first) override;
+    void DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) override;
+    void DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
+                  const WaterFrame& frame) override;
 #endif
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;

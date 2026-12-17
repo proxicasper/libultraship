@@ -218,6 +218,10 @@ constexpr int8_t OTR_G_SUNSHADOWS = OPCODE(0x4b);
 #define G_SUNSHADOWS_COLLECT_OBJECTS 2 // everything but the scenery (G_EX_SCENERY), for rooms with a ceiling
 #define G_SUNSHADOWS_GRASS 3           // not a shadow: draws the painted grass (fast/Grass.h)
 #define G_SUNSHADOWS_GRASS_GROUND 4    // the same: colours the ground under it, once the scenery is drawn
+#define G_SUNSHADOWS_WATER_FIND 5      // looks for water in the scenery drawn next (fast/Water.h)
+#define G_SUNSHADOWS_WATER_FIND_SOLID 7 // the same for water drawn as something solid
+#define G_SUNSHADOWS_WATER 6           // lays the Artist Hub's water over what was found
+#define G_SUNSHADOWS_MIST 8            // draws the Artist Hub's mist (fast/Water.h)
 
 /*
  * G_SETIMG fmt: set image formats

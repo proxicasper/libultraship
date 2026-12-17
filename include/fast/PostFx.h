@@ -159,13 +159,15 @@ struct PostFxSettings {
     float dofBlur = 0.015f;  // how far a point far behind it spreads, in screen heights
     float dofNear = 10.0f, dofFar = 12800.0f; // the camera's
 
+    bool water = false; // Water.h: needs the picture so far, like the rest here
+
     // Depth range used to turn the depth buffer into distances (game units).
     float zNear = 10.0f;
     float zFar = 12800.0f;
 
     bool Any() const {
         return active && (bloom || ambientOcclusion || haze || godlight || grading || adjust || modernSky ||
-                          depthOfField);
+                          depthOfField || water);
     }
 };
 
