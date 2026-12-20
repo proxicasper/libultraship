@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
+#include <map>
 #include <vector>
 
 // Artist Hub water: depth, ripples, reflections and foam laid over the water the game draws. The game fills in the
@@ -23,9 +25,23 @@ struct WaterField {
         float x[3], z[3];
     };
     std::vector<Floor> floors;
+    // A map of how near the rocks and walls are that stand in the water, for the foam beside them: 255 right at one, 0
+    // from kRockFoam away. Four values each place, for up to four heights of water.
+    static constexpr float kRockFoam = 110.0f;
+    struct Rocks {
+        std::vector<uint8_t> near;
+        int width = 0, height = 0;
+        float left = 0.0f, back = 0.0f, size = 1.0f; // x and z where it starts, and how wide each place is
+        float surfaces[4] = { -1e6f, -1e6f, -1e6f, -1e6f };
+        int version = 0;
+    } rocks;
     // Where the water is, as drawn in Blender (<scene>_water): three corners a triangle, each x, y, z and how far
     // waves may run up the sand from there (0..1). Empty: found from the game's own water.
     std::vector<std::array<float, 4>> shape;
+    // The game's own water: every corner seen yet, and where it goes instead. It differs where one would hang in the
+    // air beside a rock. `unknown`: seen, not looked at yet.
+    std::map<std::array<float, 3>, std::array<float, 3>> tucked;
+    std::vector<std::array<float, 3>> unknown;
     float darkness = 0.5f;        // how fast it gets darker with depth
     float ripples = 0.5f;
     float reflections = 0.5f;
@@ -33,6 +49,16 @@ struct WaterField {
     float foam = 0.5f;
     float painted = 0.0f; // how much of the game's own water texture still shows
     bool tropical = false;        // bright turquoise, as by a warm beach
+    bool falls = true;            // false: what looks like a waterfall here is light
+    // Rings spreading from what moves in the water, as the game last had them and before that: how wide, how strong.
+    struct Ring {
+        const void* of;
+        float pos[3];
+        float wide[2], strong[2]; // before, now
+        double since;             // when "now" was, in seconds
+    };
+    static constexpr size_t kRings = 32;
+    std::vector<Ring> rings;
     float poison = 0.0f;          // 0..1: deep purple, as at Woodfall
     float mist = 0.5f;            // and spray where waterfalls come down
     bool waves = false;           // waves wash up the shore: the sea, not a pool
@@ -44,6 +70,12 @@ struct WaterField {
 };
 
 WaterField& GetWaterField();
+// Finds where these steep triangles (three corners each) stand in the field's water, for field.rocks.
+void FindRocks(WaterField& field, const std::vector<std::array<float, 3>>& corners);
+// Seconds, as the water moves by.
+float WaterTime();
+// Whether a wave covers the ground there right now. under: how deep it is below the still surface.
+bool WaveCovers(const WaterField& field, float x, float z, float under);
 
 // The surface in view, for one drawn picture.
 struct WaterFrame {

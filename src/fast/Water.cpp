@@ -1,5 +1,6 @@
 #include "fast/Water.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -224,6 +225,11 @@ bool RoundWaterfall(Waterfall& fall, const std::vector<std::array<float, 3>>& pl
             const float ledge = 0.25f + 0.5f * Uneven(u / 41.0f, 4), juts = Smooth(0.5f, 0.8f, Uneven(u / 33.0f, 5));
             way += juts * 11.0f * size * Smooth(ledge - 0.06f, ledge + 0.10f, down);
             way += (fine - 0.5f) * 5.0f * size * Smooth(0.0f, 0.3f, down);
+            if (high < 200.0f) {
+                // Rounds off to the rock at both ends, or its side would stick out past the rock's corner.
+                const float end = 1.0f - std::clamp(std::min(u - row.least, row.most - u) / 26.0f, 0.0f, 1.0f);
+                way *= sqrtf(std::max(1.0f - end * end, 0.0f));
+            }
             forward = rim.forward + out * std::max(way, 1.0f);
         }
         if (brink) {
@@ -448,6 +454,144 @@ void FindShore(WaterFrame& frame) {
             frame.shore.push_back(q[k]);
         }
     }
+}
+
+void FindRocks(WaterField& field, const std::vector<std::array<float, 3>>& corners) {
+    WaterField::Rocks& rocks = field.rocks;
+    rocks.near.clear();
+    rocks.width = rocks.height = 0;
+    rocks.version++;
+    std::fill(rocks.surfaces, rocks.surfaces + 4, -1e6f);
+    int heights = 0;
+    for (const WaterArea& area : field.areas) {
+        if (heights < 4 && std::none_of(rocks.surfaces, rocks.surfaces + heights,
+                                        [&](float surface) { return fabsf(surface - area.surface) < 2.0f; })) {
+            rocks.surfaces[heights++] = area.surface;
+        }
+    }
+    struct Line {
+        float x[2], z[2];
+        int height;
+    };
+    std::vector<Line> lines;
+    float left = 1e6f, right = -1e6f, back = 1e6f, front = -1e6f;
+    for (size_t i = 0; i + 2 < corners.size(); i += 3) {
+        for (int h = 0; h < heights; h++) {
+            Line line;
+            int ends = 0;
+            for (int k = 0; k < 3; k++) {
+                const auto &a = corners[i + k], &b = corners[i + (k + 1) % 3];
+                const float over = a[1] - rocks.surfaces[h], other = b[1] - rocks.surfaces[h];
+                if ((over > 0.0f) != (other > 0.0f) && ends < 2) {
+                    const float t = over / (over - other);
+                    line.x[ends] = a[0] + (b[0] - a[0]) * t;
+                    line.z[ends++] = a[2] + (b[2] - a[2]) * t;
+                }
+            }
+            if (ends == 2) {
+                line.height = h;
+                lines.push_back(line);
+                left = std::min({ left, line.x[0], line.x[1] });
+                right = std::max({ right, line.x[0], line.x[1] });
+                back = std::min({ back, line.z[0], line.z[1] });
+                front = std::max({ front, line.z[0], line.z[1] });
+            }
+        }
+    }
+    if (lines.empty()) {
+        return;
+    }
+    constexpr float kFar = WaterField::kRockFoam;
+    left -= kFar + 10.0f;
+    back -= kFar + 10.0f;
+    const float wide = right + kFar + 10.0f - left, deep = front + kFar + 10.0f - back;
+    const float size = std::max(std::max(wide, deep) / 1400.0f, 4.0f);
+    rocks.left = left;
+    rocks.back = back;
+    rocks.size = size;
+    rocks.width = (int)ceilf(wide / size);
+    rocks.height = (int)ceilf(deep / size);
+    rocks.near.assign((size_t)rocks.width * rocks.height * 4, 0);
+    for (const Line& line : lines) {
+        const float dx = line.x[1] - line.x[0], dz = line.z[1] - line.z[0], all = dx * dx + dz * dz;
+        const int x0 = std::max((int)((std::min(line.x[0], line.x[1]) - kFar - left) / size), 0);
+        const int x1 = std::min((int)((std::max(line.x[0], line.x[1]) + kFar - left) / size), rocks.width - 1);
+        const int z0 = std::max((int)((std::min(line.z[0], line.z[1]) - kFar - back) / size), 0);
+        const int z1 = std::min((int)((std::max(line.z[0], line.z[1]) + kFar - back) / size), rocks.height - 1);
+        for (int z = z0; z <= z1; z++) {
+            for (int x = x0; x <= x1; x++) {
+                const float px = left + (x + 0.5f) * size - line.x[0], pz = back + (z + 0.5f) * size - line.z[0];
+                const float t = all > 0.0f ? std::clamp((px * dx + pz * dz) / all, 0.0f, 1.0f) : 0.0f;
+                const float away = hypotf(px - dx * t, pz - dz * t);
+                if (away < kFar) {
+                    uint8_t& near = rocks.near[((size_t)z * rocks.width + x) * 4 + line.height];
+                    near = std::max(near, (uint8_t)((1.0f - away / kFar) * 255.0f));
+                }
+            }
+        }
+    }
+}
+
+float WaterTime() {
+    static const auto sStart = std::chrono::steady_clock::now();
+    return fmodf(std::chrono::duration<float>(std::chrono::steady_clock::now() - sStart).count(), 10000.0f);
+}
+
+// The same waves as in kWaterFs (chance, hills, reach, waves and swash there): change both together.
+namespace {
+float Fract(float v) {
+    return v - floorf(v);
+}
+float Chance(float x, float y) {
+    float a = Fract(x * 0.1031f), b = Fract(y * 0.1031f), c = a;
+    const float more = a * (b + 33.33f) + b * (c + 33.33f) + c * (a + 33.33f);
+    a += more;
+    b += more;
+    c += more;
+    return Fract((a + b) * c);
+}
+float Hills(float x, float y) {
+    const float i = floorf(x), j = floorf(y), f = x - i, g = y - j;
+    const float u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f), v = g * g * g * (g * (g * 6.0f - 15.0f) + 10.0f);
+    const float a = Chance(i, j), b = Chance(i + 1.0f, j), c = Chance(i, j + 1.0f), d = Chance(i + 1.0f, j + 1.0f);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+float WaveUp(float x, float z, float time, float pace, float which) {
+    const float t = time * pace + Hills(time * pace * 0.7f, which) * 0.9f +
+                    Hills(x / 420.0f + which, z / 420.0f + which) * 1.6f;
+    float n = floorf(t);
+    const float wave = t - n, crest = 0.2f + 0.2f * Chance(n, which);
+    n += which * 50.0f;
+    const float ownX = Chance(n, 3.7f) * 60.0f, ownZ = Chance(n, 8.1f) * 60.0f;
+    const float lumps = Hills(x / 85.0f + ownX, z / 85.0f + ownZ) * 0.6f + Hills(x / 34.0f + ownZ, z / 34.0f + ownX) * 0.4f;
+    const float reach = (2.0f + 13.0f * lumps) * (0.3f + 0.7f * Chance(n, 5.3f));
+    return Smooth(0.0f, crest, wave) * (1.0f - Smooth(crest, 1.0f, wave)) * reach;
+}
+} // namespace
+
+bool WaveCovers(const WaterField& field, float x, float z, float under) {
+    if (!field.waves || under >= 30.0f) {
+        return under > 0.0f;
+    }
+    const float time = WaterTime();
+    const float rest = 0.5f + 2.0f * Hills(x / 60.0f + time * 0.03f, z / 60.0f + time * 0.03f);
+    const float up = std::max(WaveUp(x, z, time, 0.11f, 3.0f), WaveUp(x, z, time, 0.071f, 11.0f));
+    float risen = std::min((rest + up) * 0.4f - 4.0f, 0.0f);
+    // Water drawn in Blender says how much it moves.
+    for (size_t i = 0; i + 2 < field.shape.size(); i += 3) {
+        const auto &a = field.shape[i], &b = field.shape[i + 1], &c = field.shape[i + 2];
+        const float all = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2]);
+        if (fabsf(all) < 0.001f) {
+            continue;
+        }
+        const float v = ((x - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (z - a[2])) / all;
+        const float w = ((b[0] - a[0]) * (z - a[2]) - (x - a[0]) * (b[2] - a[2])) / all;
+        if (v >= 0.0f && w >= 0.0f && v + w <= 1.0f) {
+            risen *= a[3] + (b[3] - a[3]) * v + (c[3] - a[3]) * w;
+            break;
+        }
+    }
+    return under + risen * (1.0f - Smooth(0.0f, 30.0f, under)) > 0.2f;
 }
 
 } // namespace Fast

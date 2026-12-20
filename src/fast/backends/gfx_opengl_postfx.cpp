@@ -3,6 +3,7 @@
 #include "ship/window/Window.h"
 #if defined(ENABLE_OPENGL) && !defined(USE_OPENGLES)
 
+#include <chrono>
 #include <stdio.h>
 #include <string>
 #include <unordered_map>
@@ -1173,6 +1174,12 @@ uniform float uWithin; // 1: colouring all that's seen through the water the eye
 uniform float uErase; // 1: putting back the ground where the game drew water outside the water drawn in Blender
 in float vSurface;
 uniform int uFallCount;
+uniform sampler2D uRocks; // how near the rocks are, for the height of water each of its colours is for
+uniform vec4 uRocksAt;     // where that map starts, and 1 / how wide it is
+uniform vec4 uRocksHigh;
+uniform vec4 uRings[32]; // rings spreading over the water: where, and how wide
+uniform float uRingStrong[32];
+uniform int uRingCount;
 uniform float uSolid; // 1: the game hides the ground under it, so nobody knows how deep it is
 uniform float uTropical; // 0 or 1: bright and turquoise, as by a warm beach
 uniform float uPoison;   // 0..1: deep purple
@@ -1230,16 +1237,23 @@ vec2 waves(vec2 at, float pace, float which) {
     return vec2(up * (1.0 - smoothstep(crest, 1.0, wave)) * now,
                 max(up * now, reach(at, n - 1.0) * (1.0 - smoothstep(0.1, 1.0, wave))));
 }
-// How far up the sand the water is right now, in height. Two sets of waves that don't keep time with each other.
-// highest: what is still wet there.
+// How far the sea has drawn back from its own edge right now, in height (0 or less): the waves run back up to where
+// the water begins, never past it over the dry sand. Two sets of waves that don't keep time with each other.
+// highest: how far up it is still wet.
 float swash(vec2 at, out float highest) {
     float rest = 0.5 + 2.0 * hills(at / 60.0 + uTime * 0.03).x;
     vec2 a = waves(at, 0.11, 3.0), b = waves(at, 0.071, 11.0);
-    highest = rest + max(a.y, b.y);
-    return rest + max(a.x, b.x);
+    highest = min((rest + max(a.y, b.y)) * 0.4 - 4.0, 0.0);
+    return min((rest + max(a.x, b.x)) * 0.4 - 4.0, 0.0);
 }
 vec3 white() {
-    return min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75), vec3(1.0));
+    return min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75 - 0.6 * smoothstep(0.0, 0.12, uLight.b - uLight.r)), vec3(1.0));
+}
+// Foam on something: white in this light, and always clearly brighter than what it lies on.
+vec3 foamOn(vec3 ground) {
+    vec3 light = white();
+    return min(max(light, light / max(max(light.r, max(light.g, light.b)), 0.01) * dot(ground, vec3(0.299, 0.587, 0.114)) * 2.1),
+               vec3(1.0));
 }
 // The colour of the game's water, as far as it was seen yet.
 vec3 typicalColour() {
@@ -1278,9 +1292,10 @@ float foam(vec2 at, float shallow, float straight, float level, float grain, flo
     float lumps = hills(at / 24.0 + uWind * uTime * 0.05).x * 0.6 + hills(at / 8.5 - uWind * uTime * 0.07).x * 0.4;
     // A ragged front, thick here and thin there.
     float front = 1.0 - smoothstep(0.35, 1.0, shallow / max(gentle * size * (0.5 + 8.0 * lumps * lumps), 0.01));
+    front *= 1.0 - smoothstep(0.3, 0.7, slope) * uWaves; // a hard line on steep rock, which has its own (rocks)
     float there = clamp(1.0 - straight / (26.0 * size + 0.01), 0.0, 1.0) * level;
     float patches = there > 0.01 ? milky(at / 48.0 + uWind * uTime * 0.05) * smoothstep(0.0, 0.7, there) : 0.0;
-    return max(front * 0.55, patches * 0.34) * smoothstep(0.0, 0.7, shallow) * (1.0 - smoothstep(6.0, 16.0, grain));
+    return max(front * mix(0.55, 0.85, uWaves), patches * mix(0.34, 0.45 * smoothstep(0.3, 4.0, shallow), uWaves)) * smoothstep(0.0, 0.7, shallow) * (1.0 - smoothstep(6.0, 16.0, grain));
 }
 // How far away what's drawn there is, along the view.
 float behind(vec2 uv) {
@@ -1342,6 +1357,29 @@ float lens(vec3 to) {
     float wave = (hills((uEye + p * 3.0).xz / 22.0 + uTime * 0.5).x - 0.5) * 2.5;
     return smoothstep(-1.4, 1.4, uUnder - p.y + wave);
 }
+// The ground as seen through that much water: the deeper, the softer, so shadows on it lose their hard edges.
+vec3 belowWater(vec3 P, vec2 uv, float deep, float away) {
+    vec3 sum = texture(uClear, uv).rgb;
+    float size = min(deep * 0.5, 24.0), all = 1.0;
+    if (size < 0.5) {
+        return sum;
+    }
+    vec2 from = onScreen(P).xy;
+    for (int i = 0; i < 16; i++) {
+        float turn = float(i) * 2.39996323, far = size * sqrt((float(i) + 0.5) / 16.0);
+        vec2 to = uv + onScreen(P + vec3(cos(turn), 0.0, sin(turn)) * far).xy - from;
+        // Not what stands in the water.
+        float counts = inside(to) > 0.0 && behind(to) > away ? 1.0 : 0.0;
+        sum += texture(uClear, to).rgb * counts;
+        all += counts;
+    }
+    return sum / all;
+}
+// How near rocks and walls in the water are: 1 right at one. From a map of where they are, so it's the same from everywhere.
+float rocks(vec3 P) {
+    vec4 near = texture(uRocks, (P.xz - uRocksAt.xy) * uRocksAt.zw);
+    return dot(near, step(abs(uRocksHigh - P.y), vec4(12.0)));
+}
 // The surface seen from under water: what's above it shows through where you look up, bent by the ripples. Further off
 // it mirrors the water under it instead.
 void fromBelow(vec3 P) {
@@ -1358,17 +1396,20 @@ void fromBelow(vec3 P) {
     mirror *= 1.0 + clamp(dot(slope, to.xz) * 1.6, -0.35, 0.6);
     vec3 above = throughWater(texture(uClear, uv).rgb, 12.0) + white() * 0.04;
     float through = smoothstep(0.10, 0.75, to.y - dot(slope, to.xz) * 1.5);
-    vec3 color = mix(mirror, above, 0.38 + 0.55 * through);
+    // Hardly anything shows at a flat angle, or a waterfall would end in a hard white edge where the surface does.
+    vec3 color = mix(mirror, above, 0.06 + 0.87 * through);
     color = mix(color, throughWater(white() * 0.6, 200.0), 1.0 - exp(-far / 1500.0));
     float fog = clamp(dot(uDepthRow, vec4(P, 1.0)) / max(seen.z, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
-    oColor = vec4(mix(texture(uPicture, here).rgb, color, 1.0 - fog), uUnder > -500.0 ? lens(P - uEye) : 1.0);
+    color = mix(texture(uPicture, here).rgb, color, 1.0 - fog);
+    // Where the lens is still above water the game's own water goes too, or it would colour all of that.
+    oColor = vec4(uUnder > -500.0 ? mix(texture(uClear, here).rgb, color, lens(P - uEye)) : color, 1.0);
 }
 
 // What the camera sees through the water it is in, that far away: the further, the more.
 vec3 within(vec3 seen, vec3 to, float way) {
     float up = normalize(to).y;
     way = up > 0.0001 ? min(way, max(uUnder, 0.0) / up) : way; // only as far as the surface
-    return throughWater(mix(seen, throughWater(white() * 0.6, 200.0), 0.12), way * 0.3);
+    return throughWater(mix(seen, throughWater(white() * 0.6, 200.0), 0.12), way * 0.13 * (1.0 - exp(-way / 500.0))); // clear close by
 }
 void fromWithin() {
     vec2 here = gl_FragCoord.xy / uScreen;
@@ -1439,10 +1480,15 @@ void main() {
     // above the surface and dry, such as someone standing in it, isn't touched, nor is a drop to lower ground (a
     // pool's rim above the sea).
     // Past the game's own water it only goes on where the ground stays just under the surface, as at a shore it
-    // stopped short of, and fades out softly where the ground drops away.
-    float goesOn = vStrip.z > 0.0 ? 1.0 - smoothstep(2.0, 4.0, under) : 1.0;
+    // stopped short of, and fades out softly where the ground drops away. Not up the side of a rock.
+    float goesOn = vStrip.z > 0.0 ? (1.0 - smoothstep(2.0, 4.0, under)) * level : 1.0;
     if (uSolid < 0.5 && (under + highest <= 0.0 || goesOn <= 0.0)) {
-        discard;
+        if (under <= 0.0 || vStrip.z > 0.0) {
+            discard;
+        }
+        // Dry for now: the sand without the game's own water.
+        oColor = vec4(clear, 1.0);
+        return;
     }
     float shallow = under + risen * (1.0 - smoothstep(0.0, 30.0, under));
     float straight = max(under, 0.0) * mix(12.0, 1.0, beach);
@@ -1451,6 +1497,24 @@ void main() {
     vec2 slope = ripple(at, 150.0, 0.3, 30.0, grain) * 0.5 + ripple(at, 64.0, -0.45, 24.0, grain) * 0.8 +
                  ripple(at, 31.0, 0.6, 17.0, grain) * 0.9 + ripple(at, 13.0, -0.8, 11.0, grain) * 0.7;
     slope *= uLook.y * 0.24 * smoothstep(0.0, 4.0, shallow);
+    // Rings around what moves in it: three ridges one behind the other, only where there's water right now.
+    float ridges = 0.0;
+    for (int i = 0; i < uRingCount; i++) {
+        vec2 off = at - uRings[i].xz;
+        float far = length(off), part = far / max(uRings[i].w, 0.1);
+        if (part < 1.05 && abs(P.y - uRings[i].y) < 20.0) {
+            float bend = (hills(off / 9.0 + float(i) * 5.0).x - 0.5) * 0.06, high = 0.0, tips = 0.0;
+            for (int k = 0; k < 3; k++) {
+                float from = (part + bend - 0.92 + float(k) * 0.2) / 0.035;
+                float ridge = exp(-from * from) * (1.0 - float(k) * 0.25);
+                high += ridge;
+                tips -= ridge * from;
+            }
+            float much = uRingStrong[i] * smoothstep(0.0, 1.5, shallow);
+            slope += off / max(far, 0.01) * tips * much * 0.35;
+            ridges += high * much;
+        }
+    }
     vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
 
     // The ground under it, shifted by the ripples.
@@ -1480,13 +1544,19 @@ void main() {
     deep = mix(clamp(deep + max(shallow, 0.0) - max(under, 0.0) * mix(12.0, 1.0, beach), 0.0, 3000.0), 150.0, uSolid);
     // The pool under a tall waterfall is kept clear by the fresh water: its bottom shows, however deep.
     float fresh = 1.0 - smoothstep(900.0, 1800.0, tall);
-    vec3 color = throughWater(texture(uClear, uv).rgb, deep * mix(1.0, 0.04, fresh));
+    // Not so clear that what swims in it looks as if it weren't in the water at all.
+    float tints = min(deep, mix(deep, deep * 0.006 + 8.0 * (1.0 - exp(-deep / 25.0)), fresh));
+    vec3 color = throughWater(uSolid < 0.5 ? belowWater(P, uv, deep * mix(1.0, 0.002, fresh), away) : texture(uClear, uv).rgb, tints);
+    // That pool is milky, like a mineral spring: light turquoise that what's in it fades into, however deep it is.
+    color = mix(color, white() * vec3(0.34, 0.79, 0.76), fresh * 0.52 * (1.0 - exp(-deep / 130.0)));
     color = mix(color, picture, uPainted);
 
     vec3 r = reflect(-look, normal);
     r = normalize(vec3(r.x, max(r.y, 0.02), r.z));
     float shows = 0.04 + 0.96 * pow(1.0 - clamp(dot(look, normal), 0.0, 1.0), 3.5);
-    shows *= uLook.z * 1.6 * max(smoothstep(0.0, 25.0, under), uSolid);
+    // Only as deep as the wave is right now: nothing shines on the sand it left.
+    float wet = uWaves > 0.5 ? min(under, shallow) : under;
+    shows *= uLook.z * 1.6 * max(smoothstep(0.0, 25.0, wet), uSolid);
     if (shows > 0.002) {
         vec4 mirror = mirrored(P, r);
         // Tall waterfalls are drawn after the water: their light in it, broken up by the ripples.
@@ -1507,18 +1577,26 @@ void main() {
         float sun = max(dot(r, uToSun), 0.0);
         float sparkle = smoothstep(0.988, 0.992, dot(rough, uToSun)) + pow(sun, 40.0) * 0.1;
         color += mix(uSun.rgb, vec3(dot(uSun.rgb, vec3(0.34))), 0.3) * uSun.a * sparkle * (1.0 - mirror.a) *
-                 smoothstep(0.0, 0.12, uToSun.y) * max(smoothstep(0.0, 10.0, under), uSolid);
+                 smoothstep(0.0, 0.12, uToSun.y) * max(smoothstep(0.0, 10.0, wet), uSolid);
+    }
+    color = mix(color, foamOn(color), min(ridges * 0.35, 0.5));
+    if (uWaves > 0.5 && uLook.w > 0.0 && grain < 12.0 && under > 0.0) {
+        // Foam where the sea washes against rocks and cliffs: torn patches that come and go, never a line round them.
+        float beside = smoothstep(0.0, 0.9, rocks(P));
+        if (beside > 0.0) {
+            vec2 drift = at + uWind * uTime * 1.5;
+            float lumps = hills(drift / 37.0).x * 0.52 + hills(drift / 14.0 + 7.0).x * 0.35 + hills(drift / 6.0 + 3.0).x * 0.13;
+            float swell = sin(uTime * 0.7 + hills(at / 170.0).x * 12.0) * 0.07;
+            float washes = smoothstep(0.46, 1.0, lumps + swell + (beside - 0.5) * 0.55) * smoothstep(0.05, 0.6, beside);
+            color = mix(color, foamOn(color), washes * min(uLook.w * 1.6, 0.8) * smoothstep(0.0, 3.0, under) *
+                                                              (1.0 - smoothstep(6.0, 12.0, grain)));
+        }
     }
     if (uSolid < 0.5) {
         // Wet: darker where the water is shallow, and on the sand a wave left behind.
         color *= 1.0 - 0.13 * smoothstep(0.0, 2.0, under + highest) * (1.0 - smoothstep(0.0, 30.0, under));
-        if (shallow > 0.0 && under < 0.0) {
-            // A thin sheet running up the sand shows the sky.
-            vec3 sheen = mix(uHorizon, uZenith, 0.4);
-            color = mix(color, sheen, uLook.z * 0.4 * pow(1.0 - clamp(look.y, 0.0, 1.0), 3.0) *
-                                         smoothstep(0.0, 2.0, shallow) * smoothstep(0.0, 4.0, -under));
-        }
-        color = mix(color, white(), foam(ground.xz, shallow, straight, level, grain,
+        // Never darker than what it lies on, or it would be a dark line on bright sand at sunset.
+        color = mix(color, foamOn(color), foam(ground.xz, shallow, straight, level, grain,
                                          sqrt(max(1.0 - up * up, 0.0)) / max(up, 0.01)));
     }
 
@@ -1556,7 +1634,9 @@ void main() {
         color = mix(color, throughWater(clear, 400.0), 0.5 * (1.0 - smoothstep(60.0, 220.0, fall)) * deepEnough);
         color = mix(color, white(), clamp(froth, 0.0, 0.95));
     }
-    color = mix(picture, mix(clear, color, goesOn), 1.0 - fog);
+    // Starts from the bare sand at its edge, or what's left of the game's own water would draw a straight line there.
+    float begins = uSolid < 0.5 && uWaves > 0.5 ? smoothstep(0.0, 2.0, under) : 1.0;
+    color = mix(mix(clear, picture, begins), mix(clear, color, goesOn * begins), 1.0 - fog);
     if (uUnder > 0.0) {
         // Lower water, seen from inside a pool above it.
         color = mix(color, within(color, P - uEye, length(P - uEye)), lens(P - uEye));
@@ -1595,6 +1675,8 @@ struct WaterGl {
     GLuint program = 0, vao = 0, vbo = 0;
     GLuint typicalProgram = 0, smoothProgram = 0;
     GLuint clear = 0;             // the picture without water, before the first water of a picture
+    GLuint rocks = 0;             // where the rocks in the water are (WaterField::Rocks)
+    int rocksVersion = -1;
     GLuint now = 0;               // the picture just before water laid later in the same picture
     GLuint few = 0, typical = 0;  // the water in 64 x 64 points, and its average colour over the last moments
     int width = 0, height = 0;
@@ -1648,8 +1730,8 @@ bool InitWater() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     }
     glUseProgram(program);
-    const char* names[4] = { "uPicture", "uBehind", "uClear", "uTypical" };
-    for (int i = 0; i < 4; i++) {
+    const char* names[5] = { "uPicture", "uBehind", "uClear", "uTypical", "uRocks" };
+    for (int i = 0; i < 5; i++) {
         glUniform1i(glGetUniformLocation(program, names[i]), i);
     }
     glUseProgram(sWater.typicalProgram);
@@ -1807,6 +1889,30 @@ template <typename At> void DrawWaterShape(const WaterField& field, const WaterF
     glDisable(GL_STENCIL_TEST);
 }
 
+// Binds the map of the rocks in the water, handing it over again when the game made another.
+void BindRocks(const WaterField::Rocks& rocks) {
+    if (sWater.rocks == 0) {
+        glGenTextures(1, &sWater.rocks);
+    }
+    glBindTexture(GL_TEXTURE_2D, sWater.rocks);
+    if (sWater.rocksVersion == rocks.version) {
+        return;
+    }
+    sWater.rocksVersion = rocks.version;
+    const uint8_t none[4] = { 0, 0, 0, 0 };
+    const bool any = !rocks.near.empty();
+    GLint row;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &row);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, any ? rocks.width : 1, any ? rocks.height : 1, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, any ? rocks.near.data() : none);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, row);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
 } // namespace
 
 void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) {
@@ -1841,6 +1947,8 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
     glBindTexture(GL_TEXTURE_2D, sWater.clear);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, sWater.typical);
+    glActiveTexture(GL_TEXTURE4);
+    BindRocks(field.rocks);
     const GLuint program = sWater.program;
     glUseProgram(program);
     const auto at = [program](const char* name) { return glGetUniformLocation(program, name); };
@@ -1858,6 +1966,10 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
     glUniform1f(at("uTropical"), field.tropical ? 1.0f : 0.0f);
     glUniform1f(at("uPoison"), field.poison);
     glUniform1f(at("uWaves"), field.waves ? 1.0f : 0.0f);
+    const WaterField::Rocks& rocks = field.rocks;
+    glUniform4f(at("uRocksAt"), rocks.left, rocks.back, 1.0f / (rocks.size * std::max(rocks.width, 1)),
+                1.0f / (rocks.size * std::max(rocks.height, 1)));
+    glUniform4fv(at("uRocksHigh"), 1, rocks.surfaces);
     glUniform4f(at("uLook"), field.darkness, field.ripples, field.reflections, field.foam);
     glUniform4f(at("uSun"), field.sun[0], field.sun[1], field.sun[2], field.glints * 2.0f);
     glUniform3fv(at("uToSun"), 1, field.toSun);
@@ -1872,6 +1984,23 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
     if (!frame.falls.empty()) {
         glUniform4fv(at("uFalls"), (GLsizei)frame.falls.size(), &falls[0][0]);
     }
+    // The game moves them on 20 times a second; in between they go on from where they were.
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    float rings[WaterField::kRings][4], strong[WaterField::kRings];
+    GLsizei ringCount = 0;
+    for (const WaterField::Ring& ring : field.rings) {
+        if (now - ring.since < 0.3 && ringCount < (GLsizei)WaterField::kRings) {
+            const float t = std::clamp((float)(now - ring.since) * 20.0f, 0.0f, 1.0f);
+            std::copy(ring.pos, ring.pos + 3, rings[ringCount]);
+            rings[ringCount][3] = ring.wide[0] + (ring.wide[1] - ring.wide[0]) * t;
+            strong[ringCount++] = ring.strong[0] + (ring.strong[1] - ring.strong[0]) * t;
+        }
+    }
+    glUniform1i(at("uRingCount"), field.waves ? ringCount : 0);
+    if (ringCount > 0) {
+        glUniform4fv(at("uRings"), ringCount, &rings[0][0]);
+        glUniform1fv(at("uRingStrong"), ringCount, strong);
+    }
     glUniform1f(at("uErase"), 0.0f);
     glUniform1f(at("uLift"), 0.0f);
     glUniform1f(at("uUnder"), frame.under);
@@ -1883,11 +2012,11 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
         DrawWithinWater(frame);
         glUniform1f(at("uWithin"), 0.0f);
     };
-    if (frame.under > 0.0f) {
+    if (frame.under > 0.0f && frame.layer == 0) {
         within(); // the surface is further than all of it
     }
     // From just above, over the surface: the lower part of the picture is in the water first.
-    const bool dips = frame.under <= 0.0f && frame.under > -20.0f;
+    const bool dips = frame.layer == 0 && frame.under <= 0.0f && frame.under > -20.0f;
     if (frame.custom) {
         DrawWaterShape(field, frame, at);
         if (dips) {
@@ -2009,7 +2138,7 @@ float lens(vec3 to) {
 }
 
 void main() {
-    float dry = 1.0 - lens(vPos - uEye);
+    float dry = 1.0 - smoothstep(0.0, 0.6, lens(vPos - uEye)); // gone before the colour of the water is all there
     if (uKind > 0.5 && uKind < 1.5) {
         if (uUnder > 0.0 && dry > 0.0) {
             discard; // still above water there
@@ -2020,9 +2149,9 @@ void main() {
     if (dry <= 0.0 || (uUnder > 0.0 && vPos.y < uFoot)) {
         discard;
     }
-    vec3 white = min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75) * 1.2, vec3(1.0));
+    vec3 white = min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75 - 0.6 * smoothstep(0.0, 0.12, uLight.b - uLight.r)) * 1.2, vec3(1.0));
     // The foam it lands in (white() in kWaterFs): it ends in just that colour, or there would be a line between them.
-    vec3 foam = min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75), vec3(1.0)) * 0.96;
+    vec3 foam = min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75 - 0.6 * smoothstep(0.0, 0.12, uLight.b - uLight.r)), vec3(1.0)) * 0.96;
     float above = vPos.y - uFoot, join = clamp(uHigh * 0.3, 8.0, 80.0);
     if (uKind > 1.5 && uKind < 2.5) {
         // A splash: thrown up, torn apart as it comes down.
@@ -2247,6 +2376,7 @@ uniform sampler2D uBehind;
 uniform vec3 uLeast, uMost;
 uniform float uRound;
 uniform float uThick;
+uniform float uUnder; // how far under water the eye is; negative: above it
 uniform vec3 uColor;
 uniform vec2 uWind;
 uniform float uTime;
@@ -2285,8 +2415,10 @@ float thick(vec3 p) {
 }
 
 void main() {
-    if (uRound < 0.5 && uEye.y < uLeast.y) {
-        discard; // under water
+    // It lies on the water, and its straight edge would show from below.
+    float dry = 1.0 - smoothstep(-4.0, 3.0, uUnder);
+    if (dry <= 0.0 || (uRound < 0.5 && uEye.y < uLeast.y)) {
+        discard;
     }
     vec3 ray = vPos - uEye; // 1: the side of the box this was drawn on
     vec3 safe = mix(ray, vec3(1e-4), lessThan(abs(ray), vec3(1e-4)));
@@ -2309,7 +2441,7 @@ void main() {
         all += thick(uEye + ray * (from + part * (float(i) + jitter)));
     }
     float shows = 1.0 - exp(-all * part * length(ray) * uThick);
-    oColor = vec4(uColor, shows * 0.8);
+    oColor = vec4(uColor, shows * 0.8 * dry);
 }
 )GLSL";
 
@@ -2361,6 +2493,7 @@ void GfxRenderingAPIOGL::DrawMist(int fbId, const std::vector<MistBank>& banks, 
     glUniform2f(at("uScreen"), (float)fb.width, (float)fb.height);
     glUniform2fv(at("uWind"), 1, field.wind);
     glUniform1f(at("uTime"), frame.time);
+    glUniform1f(at("uUnder"), frame.under);
     for (const MistBank& bank : banks) {
         // Only the part near the camera: a lake can be larger than the camera sees.
         const float reach = bank.round ? 1e6f : 2400.0f;

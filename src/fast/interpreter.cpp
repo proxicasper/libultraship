@@ -2321,7 +2321,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     if (mFindWater && !is_rect) {
         // A see-through sheet of white water coming down: a waterfall. Where it reaches the water, that churns.
         const auto& fallTile = mRdp->texture_tile[mRdp->first_tile_index];
-        if ((mRsp->extra_geometry_mode & G_EX_SCENERY) != 0 && fallTile.fmt == G_IM_FMT_I && mRdp->prim_color.a < 250 &&
+        if (GetWaterField().falls && (mRsp->extra_geometry_mode & G_EX_SCENERY) != 0 && fallTile.fmt == G_IM_FMT_I && mRdp->prim_color.a < 250 &&
             std::min({ mRdp->prim_color.r, mRdp->prim_color.g, mRdp->prim_color.b }) > 200) {
             const LoadedVertex* low[3] = { v1, v2, v3 };
             std::sort(low, low + 3, [](const LoadedVertex* a, const LoadedVertex* b) { return a->casterPos[1] < b->casterPos[1]; });
@@ -2371,6 +2371,32 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             for (const LoadedVertex* corner : v_arr) {
                 mWater.corners.push_back({ { corner->casterPos[0], custom ? corner->casterPos[1] : surface,
                                              corner->casterPos[2] } });
+            }
+            if (!custom && !mWater.solid) {
+                // A corner that would hang in the air beside a rock goes to the rock's side, the game's water with it.
+                static LoadedVertex sMoved[3];
+                LoadedVertex** const all[3] = { &v1, &v2, &v3 };
+                WaterField& field = GetWaterField();
+                for (int k = 0; k < 3; k++) {
+                    float* pos = mWater.corners[mWater.corners.size() - 3 + k].pos;
+                    const std::array<float, 3> key = { pos[0], pos[1], pos[2] };
+                    const auto found = field.tucked.find(key);
+                    if (found == field.tucked.end()) {
+                        if (field.tucked.size() + field.unknown.size() < 4096) {
+                            field.unknown.push_back(key);
+                        }
+                    } else if (found->second != key) {
+                        const float x = found->second[0] - key[0], z = found->second[2] - key[2];
+                        const auto& to = mRsp->P_matrix;
+                        sMoved[k] = **all[k];
+                        sMoved[k].x += AdjXForAspectRatio(x * to[0][0] + z * to[2][0]);
+                        sMoved[k].y += x * to[0][1] + z * to[2][1];
+                        sMoved[k].z += x * to[0][2] + z * to[2][2];
+                        sMoved[k].w += x * to[0][3] + z * to[2][3];
+                        *all[k] = v_arr[k] = &sMoved[k];
+                        std::copy(found->second.begin(), found->second.end(), pos);
+                    }
+                }
             }
         } else if (!mWater.solid && !mWater.corners.empty() && mWaterLayers < 3 && !WaterWaits()) {
             DrawWater();
@@ -5181,8 +5207,7 @@ bool Interpreter::SetView(WaterFrame& frame) {
     frame.fogColor[2] = mRdp->fog_color.b / 255.0f;
     frame.fogMul = mRsp->fog_mul / 255.0f;
     frame.fogOffset = mRsp->fog_offset / 255.0f;
-    static const auto sStart = std::chrono::steady_clock::now();
-    frame.time = fmodf(std::chrono::duration<float>(std::chrono::steady_clock::now() - sStart).count(), 10000.0f);
+    frame.time = WaterTime();
     mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
     mRenderingState.viewport = mRdp->viewport;
     mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
@@ -5200,7 +5225,7 @@ void Interpreter::DrawWater(bool shapeOnly) {
         return;
     }
     mWater.layer = mWaterLayers++;
-    mWater.under = mWater.layer == 0 && !mWater.solid ? UnderWater(mWater.eye) : WaterFrame::kDry;
+    mWater.under = !mWater.solid ? UnderWater(mWater.eye) : WaterFrame::kDry;
     mShapeDrawn = mShapeDrawn || (mWater.custom && mWater.layer == 0);
     FindShore(mWater);
     mRapi->DrawWater(mGameFb, GetWaterField(), mWater);
@@ -5318,6 +5343,7 @@ void Interpreter::DrawMist() {
     Flush();
     WaterFrame frame;
     if (SetView(frame)) {
+        frame.under = UnderWater(frame.eye);
         mRapi->DrawMist(mGameFb, GetMist(), GetWaterField(), frame);
     }
 }
