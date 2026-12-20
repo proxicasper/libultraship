@@ -213,6 +213,7 @@ constexpr int8_t OTR_G_SUNSHADOWS = OPCODE(0x4b);
 #define G_EX_INVERT_CULLING 0x00000001
 #define G_EX_ALWAYS_EXECUTE_BRANCH 0x00000002
 #define G_EX_SCENERY 0x00000004 // drawing a room: cel shading leaves it alone unless asked
+#define G_EX_WATER 0x00000008   // drawing the surface of water that is not part of a room, such as Woodfall's
 #define G_SUNSHADOWS_DRAW 0
 #define G_SUNSHADOWS_COLLECT 1         // everything solid casts a shadow
 #define G_SUNSHADOWS_COLLECT_OBJECTS 2 // everything but the scenery (G_EX_SCENERY), for rooms with a ceiling

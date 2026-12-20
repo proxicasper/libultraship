@@ -455,11 +455,14 @@ float3 shadowTint(float2 uv) {
     }
     float coarse = shadowPlace(pos).w;
     float texel = P[29].w * (coarse > 0.5 ? 1.0 / P[29].x : 1.0);
-    // Off the surface a little, more at a grazing angle, so it doesn't shade itself.
-    float3 from = pos + n * texel * (1.0 + 2.0 * (1.0 - saturate(facing))) + P[31].xyz * texel * 1.5;
+    // Off the surface, further at a grazing angle, so it doesn't shade itself. Not toward the light: beside a wall that
+    // would be past the wall, and a bright line would run along its foot.
+    float slant = saturate(facing);
+    float3 from = pos + n * texel * (0.6 + 2.9 * sqrt(1.0 - slant * slant));
     if (known) {
         // Where its triangles turn away from the light a model would shade itself in flat patches: start further out.
-        from += P[31].xyz * (30.0 * (1.0 - lightHere));
+        // Not where the light still falls on them, however low: the foot of a wall would be lit through it.
+        from += P[31].xyz * (30.0 * (1.0 - smoothstep(0.0, 0.06, facing)));
     }
     float4 place = shadowPlace(from);
     float shade = place.w > 1.5 ? 0.0 : 1.0 - lightReaching(place);

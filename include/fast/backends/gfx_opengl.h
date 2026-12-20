@@ -110,6 +110,9 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void DrawGrassGround(const GrassField& field, const GrassFrame& frame) override;
     bool PrepareWater(int fbId, bool first) override;
     void DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) override;
+    bool DrawsWaterfalls(int fbId) override;
+    void DrawWaterfalls(int fbId, const std::vector<Waterfall>& falls, const WaterField& field,
+                        const WaterFrame& water) override;
     void DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
                   const WaterFrame& frame) override;
 #endif

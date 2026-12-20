@@ -463,16 +463,34 @@ class Interpreter {
     void DrawGrass(); // Grass.h
     void DrawGrassGround();
     void FindWater(bool solid); // Water.h
-    void DrawWater();
+    void DrawWater(bool shapeOnly = false);
+    bool WaterWaits();
+    bool TakeWaterfall(const LoadedVertex* const (&corners)[3], float s, float t);
+    void DrawWaterfalls();
     void DrawMist();
     bool SetView(WaterFrame& frame);
-    bool IsWater(const LoadedVertex* const (&corners)[3]) const;
+    bool IsWater(const LoadedVertex* const (&corners)[3], float* surface = nullptr) const;
 
     enum class Caster { None, Solid, CutOut };
     Caster CasterKind() const;
     ShadowCasters mCasters;
     bool mCollectCasters = false;
     WaterFrame mWater;
+    bool mShapeDrawn = false; // the water drawn in Blender, in this picture
+    int mWaterWaits = -1; // 1: it is drawn after all else that is see-through, in this picture; -1: not looked up yet
+    std::vector<std::array<float, 4>> mFallsSeen; // where waterfalls come down, in this picture
+    // Falling water the Artist Hub draws itself, in this picture: three corners a triangle.
+    std::vector<std::array<float, 3>> mFalling;
+    std::vector<std::array<float, 3>> mFallsFrom; // what mFalls was made from
+    std::vector<Waterfall> mFalls;
+    int mFallsAge = 0;
+    // Which sheets flow: their texture moves. By the middle of each triangle; what it was set to last.
+    struct Flow {
+        float s = 0.0f, t = 0.0f;
+        bool flows = false;
+    };
+    std::map<std::array<int, 3>, Flow> mFlows;
+    std::vector<WaterFrame::Corner> mSurfaces; // the game's own water in this picture
     bool mFindWater = false;
     int mWaterLayers = 0; // how often water was laid over this picture
     GrassFrame mGrassFrame;

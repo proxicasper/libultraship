@@ -2319,20 +2319,60 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         }
     }
     if (mFindWater && !is_rect) {
+        // A see-through sheet of white water coming down: a waterfall. Where it reaches the water, that churns.
+        const auto& fallTile = mRdp->texture_tile[mRdp->first_tile_index];
+        if ((mRsp->extra_geometry_mode & G_EX_SCENERY) != 0 && fallTile.fmt == G_IM_FMT_I && mRdp->prim_color.a < 250 &&
+            std::min({ mRdp->prim_color.r, mRdp->prim_color.g, mRdp->prim_color.b }) > 200) {
+            const LoadedVertex* low[3] = { v1, v2, v3 };
+            std::sort(low, low + 3, [](const LoadedVertex* a, const LoadedVertex* b) { return a->casterPos[1] < b->casterPos[1]; });
+            if (low[2]->casterPos[1] - low[0]->casterPos[1] > 20.0f) {
+                const bool edge = low[1]->casterPos[1] - low[0]->casterPos[1] < 5.0f;
+                // A low drop is white all along its edge, so it needs more places.
+                const int places = !edge ? 1 : low[2]->casterPos[1] - low[0]->casterPos[1] < 200.0f ? 5 : 3;
+                for (int k = 0; k < places; k++) {
+                    const float t = places > 1 ? k / (places - 1.0f) : 0.0f;
+                    float p[3];
+                    for (int c = 0; c < 3; c++) {
+                        p[c] = low[0]->casterPos[c] + (low[1]->casterPos[c] - low[0]->casterPos[c]) * t;
+                    }
+                    bool near = false;
+                    for (const auto& f : mFallsSeen) {
+                        near = near || (fabsf(f[0] - p[0]) < 40.0f && fabsf(f[1] - p[1]) < 20.0f && fabsf(f[2] - p[2]) < 40.0f);
+                    }
+                    if (!near && mFallsSeen.size() < WaterFrame::kFalls) {
+                        mFallsSeen.push_back(
+                            { p[0], p[1], p[2], low[2]->casterPos[1] - low[0]->casterPos[1] });
+                    }
+                }
+            }
+            if (!mWater.solid && !GetWaterField().plain && TakeWaterfall(v_arr, (float)fallTile.uls, (float)fallTile.ult)) {
+                return;
+            }
+        }
         if ((v1->clip_rej & v2->clip_rej & v3->clip_rej) != 0) {
             return;
         }
         // What's see-through is drawn in order, so the water is laid over the game's before anything else follows,
         // such as a waterfall in front of it. Each time costs two copies of the picture; a few are enough.
-        if (IsWater({ v1, v2, v3 })) {
+        float surface = 0.0f;
+        if (IsWater({ v1, v2, v3 }, &surface)) {
+            if (mWater.custom && !mWater.solid && mWaterLayers > 0) {
+                // The water drawn in Blender is there already, all of it. The rest of the game's would only go over
+                // it, or over what was drawn since, such as a waterfall in front.
+                return;
+            }
             if (mWater.corners.empty() && !mWater.solid) {
                 Flush();
                 mFindWater = mRapi->PrepareWater(mGameFb, mWaterLayers == 0);
             }
+            // Laid at the water's own height: some of the game's is drawn a little above it, and surfaces at different
+            // heights would meet in a step. With a shape from Blender these are only hidden: where they are drawn.
+            const bool custom = !GetWaterField().shape.empty() && !mWater.solid;
             for (const LoadedVertex* corner : v_arr) {
-                mWater.corners.push_back({ { corner->casterPos[0], corner->casterPos[1], corner->casterPos[2] } });
+                mWater.corners.push_back({ { corner->casterPos[0], custom ? corner->casterPos[1] : surface,
+                                             corner->casterPos[2] } });
             }
-        } else if (!mWater.solid && !mWater.corners.empty() && mWaterLayers < 3) {
+        } else if (!mWater.solid && !mWater.corners.empty() && mWaterLayers < 3 && !WaterWaits()) {
             DrawWater();
         }
     }
@@ -5014,25 +5054,32 @@ void Interpreter::FindWater(bool solid) {
     mWater.corners.clear();
     mWater.solid = solid;
     mWaterLayers = 0;
+    mWaterWaits = -1;
+    if (solid) {
+        mShapeDrawn = false; // the first of the two each picture
+    }
     mFindWater = mRendersToFb && !mFbActive && !GetWaterField().areas.empty();
 }
 
 // A level triangle of the scenery, just where the scene says there's water.
-bool Interpreter::IsWater(const LoadedVertex* const (&corners)[3]) const {
+bool Interpreter::IsWater(const LoadedVertex* const (&corners)[3], float* surface) const {
     const float y = corners[0]->casterPos[1];
-    if ((mRsp->extra_geometry_mode & G_EX_SCENERY) == 0 || fabsf(corners[1]->casterPos[1] - y) > 1.0f ||
+    const bool marked = (mRsp->extra_geometry_mode & G_EX_WATER) != 0; // sure to be water, even where there's a floor
+    if ((!marked && (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0) || fabsf(corners[1]->casterPos[1] - y) > 1.0f ||
         fabsf(corners[2]->casterPos[1] - y) > 1.0f) {
         return false;
     }
     const float x = (corners[0]->casterPos[0] + corners[1]->casterPos[0] + corners[2]->casterPos[0]) / 3.0f;
     const float z = (corners[0]->casterPos[2] + corners[1]->casterPos[2] + corners[2]->casterPos[2]) / 3.0f;
+    const float past = mWater.solid ? 50.0f : 80.0f; // the pool at Zora Cape is drawn that much wider than its area
     for (const WaterArea& area : GetWaterField().areas) {
-        // Some surfaces are drawn a little above the water's height (Zora Cape's shallows, Deku Palace's moat).
-        if (y - area.surface > -2.5f && y - area.surface < 15.0f && x > area.left - 50.0f && x < area.right + 50.0f &&
-            z > area.back - 50.0f && z < area.front + 50.0f) {
+        // See-through surfaces can be drawn a little above the water's height (Zora Cape's shallows). Solid ones
+        // that high are sand or floors.
+        if (y - area.surface > -2.5f && y - area.surface < (mWater.solid ? 2.5f : 15.0f) && x > area.left - past && x < area.right + past &&
+            z > area.back - past && z < area.front + past) {
             for (const WaterField::Floor& floor : GetWaterField().floors) {
                 int left = 0, right = 0;
-                for (int i = 0; i < 3 && mWater.solid; i++) {
+                for (int i = 0; i < 3 && mWater.solid && !marked; i++) {
                     const int k = (i + 1) % 3;
                     const float side = (floor.x[k] - floor.x[i]) * (z - floor.z[i]) -
                                        (floor.z[k] - floor.z[i]) * (x - floor.x[i]);
@@ -5043,10 +5090,61 @@ bool Interpreter::IsWater(const LoadedVertex* const (&corners)[3]) const {
                     return false;
                 }
             }
+            if (surface != nullptr) {
+                *surface = area.surface;
+            }
             return true;
         }
     }
     return false;
+}
+
+// How far under water a place is (WaterFrame::under).
+static float UnderWater(const float (&eye)[3]) {
+    constexpr float kNear = 20.0f; // above water: only just
+    const WaterField& field = GetWaterField();
+    const float from = eye[1] - kNear;
+    float surface = 1e9f;
+    for (const WaterArea& area : field.areas) {
+        if (eye[0] > area.left && eye[0] < area.right && eye[2] > area.back && eye[2] < area.front && area.surface > from) {
+            surface = std::min(surface, area.surface);
+        }
+    }
+    if (!field.shape.empty()) {
+        surface = 1e9f; // it can reach past the areas Link swims in
+        for (size_t i = 0; i + 2 < field.shape.size(); i += 3) {
+            const auto &a = field.shape[i], &b = field.shape[i + 1], &c = field.shape[i + 2];
+            if (std::max({ a[1], b[1], c[1] }) <= from) {
+                continue;
+            }
+            const float area = (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+            if (fabsf(area) < 1e-4f) {
+                continue;
+            }
+            const float s = ((eye[0] - a[0]) * (c[2] - a[2]) - (eye[2] - a[2]) * (c[0] - a[0])) / area;
+            const float t = ((b[0] - a[0]) * (eye[2] - a[2]) - (b[2] - a[2]) * (eye[0] - a[0])) / area;
+            if (s >= 0.0f && t >= 0.0f && s + t <= 1.0f) {
+                const float y = a[1] + (b[1] - a[1]) * s + (c[1] - a[1]) * t;
+                if (y > from) {
+                    surface = std::min(surface, y);
+                }
+            }
+        }
+    }
+    return surface < 1e8f ? surface - eye[1] : WaterFrame::kDry;
+}
+
+// From under water its colour goes over all that's see-through too, such as the game's own waterfalls and their spray:
+// they reach below its surface.
+bool Interpreter::WaterWaits() {
+    if (mWaterLayers > 0) {
+        return false;
+    }
+    if (mWaterWaits < 0) {
+        WaterFrame frame;
+        mWaterWaits = SetView(frame) && UnderWater(frame.eye) > 0.0f ? 1 : 0;
+    }
+    return mWaterWaits == 1;
 }
 
 // Where the camera is, and the viewport in use, for drawing in the world.
@@ -5092,18 +5190,125 @@ bool Interpreter::SetView(WaterFrame& frame) {
     return true;
 }
 
-void Interpreter::DrawWater() {
-    if (mWater.corners.empty() || mFbActive) {
+void Interpreter::DrawWater(bool shapeOnly) {
+    mWater.custom = !GetWaterField().shape.empty() && !mWater.solid;
+    if ((mWater.corners.empty() && !shapeOnly) || mFbActive) {
         return;
     }
     Flush();
     if (!SetView(mWater)) {
         return;
     }
-    mWaterLayers++;
+    mWater.layer = mWaterLayers++;
+    mWater.under = mWater.layer == 0 && !mWater.solid ? UnderWater(mWater.eye) : WaterFrame::kDry;
+    mShapeDrawn = mShapeDrawn || (mWater.custom && mWater.layer == 0);
     FindShore(mWater);
     mRapi->DrawWater(mGameFb, GetWaterField(), mWater);
+    if (!mWater.custom && !mWater.solid) {
+        mSurfaces.insert(mSurfaces.end(), mWater.corners.begin(), mWater.corners.end());
+    }
     mWater.corners.clear();
+}
+
+// Whether the Artist Hub draws this triangle of a waterfall instead: it flows, and down into water.
+bool Interpreter::TakeWaterfall(const LoadedVertex* const (&corners)[3], float s, float t) {
+    if (!mRapi->DrawsWaterfalls(mGameFb)) {
+        return false;
+    }
+    std::array<float, 3> places[3];
+    std::array<int, 3> middle;
+    for (int c = 0; c < 3; c++) {
+        for (int k = 0; k < 3; k++) {
+            places[k][c] = corners[k]->casterPos[c];
+        }
+        middle[c] = (int)lroundf(places[0][c] + places[1][c] + places[2][c]);
+    }
+    // The pool above can be drawn with the same texture: only what is steep falls.
+    float u[3], v[3];
+    for (int c = 0; c < 3; c++) {
+        u[c] = places[1][c] - places[0][c];
+        v[c] = places[2][c] - places[0][c];
+    }
+    const float x = u[1] * v[2] - u[2] * v[1], y = u[2] * v[0] - u[0] * v[2], z = u[0] * v[1] - u[1] * v[0];
+    if (x * x + z * z < 0.08f * y * y || x * x + z * z < 1.0f) {
+        return false;
+    }
+    if (mFlows.size() > 4096) {
+        mFlows.clear();
+    }
+    const auto [found, added] = mFlows.insert({ middle, { s, t, false } });
+    Flow& flow = found->second;
+    flow.flows = flow.flows || flow.s != s || flow.t != t;
+    const float top = std::max({ places[0][1], places[1][1], places[2][1] });
+    float surface;
+    if (!flow.flows) {
+        return false;
+    }
+    if (!WaterBelow(places, 3, top, &surface)) {
+        // The game's sheets go on below the water they fall into; through ours that shows as a dark strip.
+        return GoesOnBelowWater(places, 3, top);
+    }
+    mFalling.insert(mFalling.end(), places, places + 3);
+    return true;
+}
+
+void Interpreter::DrawWaterfalls() {
+    if (!mFalling.empty() && mRendersToFb && !mFbActive) {
+        Flush();
+        WaterFrame frame;
+        if (SetView(frame)) {
+            frame.corners = std::move(mSurfaces);
+            // They rarely change. The water they come from and fall into can, slowly.
+            if (mFalling != mFallsFrom || ++mFallsAge > 30) {
+                std::vector<std::array<float, 3>> surfaces;
+                for (const auto& corner : frame.corners) {
+                    surfaces.push_back({ corner.pos[0], corner.pos[1], corner.pos[2] });
+                }
+                for (const auto& corner : GetWaterField().shape) {
+                    surfaces.push_back({ corner[0], corner[1], corner[2] });
+                }
+                mFalls = FindWaterfalls(mFalling, surfaces);
+                mFallsFrom = mFalling;
+                mFallsAge = 0;
+            }
+            const std::vector<Waterfall>& falls = mFalls;
+            frame.under = UnderWater(frame.eye);
+            mRapi->DrawWaterfalls(mGameFb, falls, GetWaterField(), frame);
+            // Spray billows out where the high ones come down.
+            std::vector<MistBank> spray;
+            for (const Waterfall& fall : falls) {
+                const float high = fall.most[1] - fall.foot;
+                if (high < 200.0f || GetWaterField().mist <= 0.0f) {
+                    continue;
+                }
+                float left = 1e9f, right = -1e9f, back = 1e9f, front = -1e9f;
+                for (const auto& corner : fall.corners) {
+                    if (corner.pos[1] < fall.foot + high * 0.3f) {
+                        left = std::min(left, corner.pos[0]);
+                        right = std::max(right, corner.pos[0]);
+                        back = std::min(back, corner.pos[2]);
+                        front = std::max(front, corner.pos[2]);
+                    }
+                }
+                if (left > right) {
+                    continue;
+                }
+                const float out = std::clamp(high * 0.3f, 130.0f, 420.0f);
+                MistBank bank{ left - out, right + out, back - out, front + out, fall.foot,
+                               fall.foot + std::min(high * 0.6f, out * 1.6f), true };
+                bank.thick = 0.008f * GetWaterField().mist;
+                for (int c = 0; c < 3; c++) {
+                    bank.color[c] = std::min(GetWaterField().light[c] * 0.95f, 1.0f);
+                }
+                spray.push_back(bank);
+            }
+            if (!spray.empty()) {
+                mRapi->DrawMist(mGameFb, spray, GetWaterField(), frame);
+            }
+        }
+    }
+    mFalling.clear();
+    mSurfaces.clear();
 }
 
 void Interpreter::DrawMist() {
@@ -5193,7 +5398,24 @@ bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
         gfx->FindWater(true);
     } else if (what == G_SUNSHADOWS_WATER) {
         gfx->DrawWater();
+        // Water drawn in Blender goes where the game has none on screen too.
+        // So does the colour of the water the camera is in.
+        if (gfx->mFindWater && !gfx->mShapeDrawn && !gfx->mWater.solid &&
+            (!GetWaterField().shape.empty() || (gfx->mWaterLayers == 0 && gfx->SetView(gfx->mWater) &&
+                                                UnderWater(gfx->mWater.eye) > WaterFrame::kDry))) {
+            gfx->Flush();
+            if (gfx->mRapi->PrepareWater(gfx->mGameFb, gfx->mWaterLayers == 0)) {
+                gfx->DrawWater(true);
+            }
+        }
+        gfx->DrawWaterfalls();
         gfx->mFindWater = false;
+        // Seen while this picture was drawn, so mostly after its water: used for the next one.
+        gfx->mWater.falls = std::move(gfx->mFallsSeen);
+        if (GetWaterField().plain) {
+            gfx->mWater.falls.clear();
+        }
+        gfx->mFallsSeen.clear();
     } else if (what == G_SUNSHADOWS_MIST) {
         gfx->DrawMist();
     } else if (what == G_SUNSHADOWS_GRASS) {

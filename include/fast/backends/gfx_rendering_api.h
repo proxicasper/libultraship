@@ -113,6 +113,13 @@ class GfxRenderingAPI {
     virtual void DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) {
     }
     // Artist Hub: the same for mist, over everything drawn so far.
+    // The Artist Hub's waterfalls, in place of the game's. water: the surfaces in view, which hide what's below them.
+    virtual bool DrawsWaterfalls(int fbId) {
+        return false;
+    }
+    virtual void DrawWaterfalls(int fbId, const std::vector<Waterfall>& falls, const WaterField& field,
+                                const WaterFrame& water) {
+    }
     virtual void DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
                           const WaterFrame& frame) {
     }

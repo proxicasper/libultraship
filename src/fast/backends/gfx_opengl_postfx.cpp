@@ -1134,13 +1134,18 @@ uniform mat4 uMatrix;
 uniform vec4 uDepthRow;
 uniform vec3 uEye;
 uniform vec2 uFog;
+uniform float uLift; // how far the water drawn in Blender is raised where waves may run up the sand
 out vec3 vPos;
 out float vFog;
 out vec3 vStrip;
+out float vSurface;
 void main() {
-    vPos = aCorner;
+    // Raised, so it's in front of the sand the waves run up; the fragment shader finds the surface itself.
+    // Never as high as the eye, or it couldn't be seen from just above the water; and not from under it.
+    vPos = aCorner + vec3(0.0, aStrip.z < -0.5 ? min(uLift * aStrip.x, max(uEye.y - aCorner.y, 0.0) * 0.5) : 0.0, 0.0);
+    vSurface = aCorner.y;
     vStrip = aStrip;
-    vec4 pos = vec4(mix(aCorner, uEye, 0.0005), 1.0);
+    vec4 pos = vec4(mix(vPos, uEye, 0.0005), 1.0);
     gl_Position = uMatrix * pos;
     vFog = clamp(dot(uDepthRow, pos) / max(gl_Position.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
 }
@@ -1157,12 +1162,20 @@ uniform vec4 uView;   // the viewport
 uniform vec2 uScreen; // the framebuffer
 uniform sampler2D uPicture;
 uniform sampler2D uBehind;
-uniform sampler2D uClear;   // the picture before the game drew its water
+uniform sampler2D uClear;   // the picture before the game drew its water, the same for all of it in a picture
+uniform vec4 uDepthRow;
+uniform vec2 uFog;
 uniform sampler2D uTypical; // the colour of the game's water, on average
 uniform float uPainted;
-uniform float uWash; // 1: drawing what washes up on the sand around it
+uniform vec4 uFalls[24]; // where waterfalls come down, and from how high
+uniform float uUnder; // how far under water the eye is (less than 0: above it)
+uniform float uWithin; // 1: colouring all that's seen through the water the eye is in
+uniform float uErase; // 1: putting back the ground where the game drew water outside the water drawn in Blender
+in float vSurface;
+uniform int uFallCount;
 uniform float uSolid; // 1: the game hides the ground under it, so nobody knows how deep it is
 uniform float uTropical; // 0 or 1: bright and turquoise, as by a warm beach
+uniform float uPoison;   // 0..1: deep purple
 uniform float uWaves;    // 0 or 1: waves wash up the shore
 uniform vec2 uWind;
 uniform float uTime;
@@ -1225,9 +1238,19 @@ float swash(vec2 at, out float highest) {
     highest = rest + max(a.y, b.y);
     return rest + max(a.x, b.x);
 }
+vec3 white() {
+    return min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75), vec3(1.0));
+}
+// The colour of the game's water, as far as it was seen yet.
+vec3 typicalColour() {
+    vec4 seen = texture(uTypical, vec2(0.5));
+    return seen.rgb + (1.0 - clamp(seen.a, 0.0, 1.0)) * white() * mix(vec3(0.18, 0.32, 0.36), vec3(0.14, 0.42, 0.44), uTropical);
+}
 // What lies under that much water.
 vec3 throughWater(vec3 under, float deep) {
-    vec3 typical = texture(uTypical, vec2(0.5)).rgb;
+    vec3 typical = typicalColour();
+    // The average of poison's swirls is greyer than they look.
+    typical = mix(typical, max(mix(vec3(dot(typical, vec3(0.34))), typical, 1.8), vec3(0.0)), uPoison);
     // Water that isn't blue or green is murky, and stays so: mud, poison.
     float murky = 1.0 - smoothstep(0.02, 0.10, max(typical.g, typical.b) - typical.r);
     murky = max(murky, smoothstep(0.0, 0.06, typical.r - typical.g));
@@ -1237,21 +1260,27 @@ vec3 throughWater(vec3 under, float deep) {
                                                0.5 * (1.0 - through));
     float far = 1.0 - exp(-deep * uLook.x * 0.012);
     vec3 body = mix(vec3(0.42, 0.60, 0.70), mix(vec3(0.35, 1.0, 0.86), vec3(0.12, 0.62, 0.66), far), uTropical);
-    body = mix(body, vec3(0.62), murky * (1.0 - uTropical));
-    return mix(typical * mix(vec3(0.8), body, min(uLook.x * 1.6, 1.0)), color, through);
-}
-vec3 white() {
-    return min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75), vec3(1.0));
+    body = mix(body, vec3(mix(0.62, 0.85, uPoison)), murky * (1.0 - uTropical));
+    color = mix(typical * mix(vec3(0.8), body, min(uLook.x * 1.6, 1.0)), color, through);
+    // Yellow light, as at sunrise and sunset, would make turquoise look full of algae: green goes over into blue. Goes
+    // by the light alone, so it comes and goes as slowly as that does.
+    float yellow = clamp(1.0 - uLight.b / max(max(uLight.r, uLight.g), 0.01), 0.0, 1.0);
+    float least = 0.95 + 0.55 * yellow;
+    float green = (0.7 * color.g + 0.3 * color.b) / (0.7 + 0.3 * least);
+    vec3 turquoise = color.b < least * color.g ? vec3(color.r, green, least * green) : color;
+    return mix(color, turquoise, uTropical * smoothstep(0.0, 0.4, 1.0 - through.g)); // also where it is shallow
 }
 // shallow: how deep it is with the swash; straight: without.
-float foam(vec2 at, float shallow, float straight, float level, float grain) {
+float foam(vec2 at, float shallow, float straight, float level, float grain, float slope) {
     float size = uLook.w * 2.0 * mix(0.14, 1.0, level);
+    // Measured across the sand, not in height: on a nearly flat beach a little height is a long way.
+    float gentle = clamp(slope / 0.05, 0.15, 1.0);
     float lumps = hills(at / 24.0 + uWind * uTime * 0.05).x * 0.6 + hills(at / 8.5 - uWind * uTime * 0.07).x * 0.4;
     // A ragged front, thick here and thin there.
-    float front = 1.0 - smoothstep(0.35, 1.0, shallow / max(size * (0.5 + 8.0 * lumps * lumps), 0.01));
+    float front = 1.0 - smoothstep(0.35, 1.0, shallow / max(gentle * size * (0.5 + 8.0 * lumps * lumps), 0.01));
     float there = clamp(1.0 - straight / (26.0 * size + 0.01), 0.0, 1.0) * level;
     float patches = there > 0.01 ? milky(at / 48.0 + uWind * uTime * 0.05) * smoothstep(0.0, 0.7, there) : 0.0;
-    return max(front * 0.8, patches * 0.34) * smoothstep(0.0, 0.7, shallow) * (1.0 - smoothstep(6.0, 16.0, grain));
+    return max(front * 0.55, patches * 0.34) * smoothstep(0.0, 0.7, shallow) * (1.0 - smoothstep(6.0, 16.0, grain));
 }
 // How far away what's drawn there is, along the view.
 float behind(vec2 uv) {
@@ -1305,94 +1334,234 @@ vec4 mirrored(vec3 from, vec3 r) {
     return vec4(sky, 0.0);
 }
 
+// How much of the lens is in the water where this pixel looks through it: near the surface the water comes up the
+// picture, instead of being all there from one moment to the next.
+float lens(vec3 to) {
+    float ahead = length(to) / max((uMatrix * vec4(uEye + to, 1.0)).w, 0.001); // of one step into the picture
+    vec3 p = to / max(length(to), 0.001) * ahead * 14.0;
+    float wave = (hills((uEye + p * 3.0).xz / 22.0 + uTime * 0.5).x - 0.5) * 2.5;
+    return smoothstep(-1.4, 1.4, uUnder - p.y + wave);
+}
+// The surface seen from under water: what's above it shows through where you look up, bent by the ripples. Further off
+// it mirrors the water under it instead.
+void fromBelow(vec3 P) {
+    vec2 here = gl_FragCoord.xy / uScreen, at = P.xz;
+    vec3 to = P - uEye;
+    float far = length(to), grain = sqrt(length(dFdx(at)) * length(dFdy(at)));
+    to /= max(far, 0.001);
+    vec2 slope = ripple(at, 150.0, 0.3, 30.0, grain) * 0.5 + ripple(at, 64.0, -0.45, 24.0, grain) * 0.8 +
+                 ripple(at, 31.0, 0.6, 17.0, grain) * 0.9 + ripple(at, 13.0, -0.8, 11.0, grain) * 0.7;
+    slope *= uLook.y * 0.3;
+    vec3 seen = onScreen(P), bent = onScreen(P + vec3(slope.x, 0.0, slope.y) * 45.0);
+    vec2 uv = inside(bent.xy) > 0.0 && behind(bent.xy) > seen.z ? bent.xy : here;
+    vec3 mirror = throughWater(white() * 0.6, 110.0);
+    mirror *= 1.0 + clamp(dot(slope, to.xz) * 1.6, -0.35, 0.6);
+    vec3 above = throughWater(texture(uClear, uv).rgb, 12.0) + white() * 0.04;
+    float through = smoothstep(0.10, 0.75, to.y - dot(slope, to.xz) * 1.5);
+    vec3 color = mix(mirror, above, 0.38 + 0.55 * through);
+    color = mix(color, throughWater(white() * 0.6, 200.0), 1.0 - exp(-far / 1500.0));
+    float fog = clamp(dot(uDepthRow, vec4(P, 1.0)) / max(seen.z, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
+    oColor = vec4(mix(texture(uPicture, here).rgb, color, 1.0 - fog), uUnder > -500.0 ? lens(P - uEye) : 1.0);
+}
+
+// What the camera sees through the water it is in, that far away: the further, the more.
+vec3 within(vec3 seen, vec3 to, float way) {
+    float up = normalize(to).y;
+    way = up > 0.0001 ? min(way, max(uUnder, 0.0) / up) : way; // only as far as the surface
+    return throughWater(mix(seen, throughWater(white() * 0.6, 200.0), 0.12), way * 0.3);
+}
+void fromWithin() {
+    vec2 here = gl_FragCoord.xy / uScreen;
+    vec3 to = vPos - uEye; // a triangle around the whole view
+    float way = min(behind(here), 4000.0) * length(to) / max((uMatrix * vec4(vPos, 1.0)).w, 0.001);
+    oColor = vec4(within(texture(uPicture, here).rgb, to, way), lens(to));
+}
+
 void main() {
-    if (uEye.y < vPos.y) {
-        discard; // seen from below, the game's own water stays
+    if (uWithin > 0.5) {
+        fromWithin();
+        return;
     }
+    // Where this view meets the surface (below what's drawn, where it is raised for the waves).
+    vec3 P = vPos;
+    if (vPos.y > vSurface + 0.001 && abs(uEye.y - vPos.y) > 0.001) {
+        P = uEye + (vPos - uEye) * ((uEye.y - vSurface) / (uEye.y - vPos.y));
+    }
+    if (uEye.y < P.y) {
+        // Under water only the surface right above counts, not that of a higher pool further on.
+        if (uErase > 0.5 || vStrip.z > 0.0 || uEye.y >= vSurface || (uUnder > 0.0 && vSurface > uEye.y + uUnder + 15.0)) {
+            discard;
+        }
+        fromBelow(P);
+        return;
+    }
+    if (uErase > 0.5) {
+        // The game's own water, outside the water drawn in Blender: the ground as it was before it.
+        oColor = vec4(texture(uClear, gl_FragCoord.xy / uScreen).rgb, 1.0);
+        return;
+    }
+    // Everything here depends only on where it is in the world, never on which triangle draws it: the game's own
+    // and the strips past its edges give the same colour where they meet, so no edge of theirs can show.
     vec2 here = gl_FragCoord.xy / uScreen;
     vec3 picture = texture(uPicture, here).rgb;
     vec3 clear = texture(uClear, here).rgb;
-    float away = 1.0 / gl_FragCoord.w;
+    vec4 seen = uMatrix * vec4(P, 1.0);
+    float fog = clamp(dot(uDepthRow, vec4(P, 1.0)) / max(seen.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
+    float away = (uMatrix * vec4(P, 1.0)).w;
     float bottom = behind(here);
-    vec3 look = uEye - vPos;
+    vec3 look = uEye - P;
     look /= max(length(look), 0.001);
 
-    vec3 ground = mix(uEye, vPos, bottom / away);
-    vec2 at = uWash > 0.5 ? ground.xz : vPos.xz;
+    vec3 ground = mix(uEye, P, bottom / away);
+    vec2 at = P.xz;
     float grain = sqrt(length(dFdx(at)) * length(dFdy(at)));
     vec3 facing = cross(dFdx(ground), dFdy(ground));
     float up = abs(facing.y) / max(length(facing), 0.0001);
     float level = smoothstep(0.3, 0.8, up); // 0: a wall, a post, someone wading
-    // 0: a level floor. A pool with one is shallow all over, but has no beach.
-    float beach = smoothstep(0.015, 0.06, sqrt(max(1.0 - up * up, 0.0)) / max(up, 0.01));
-    float under = vPos.y - ground.y;
+    // 0: a level floor. A pool with one is shallow all over, but has no beach. The sea always has one.
+    float beach = uWaves > 0.5 ? 1.0 : smoothstep(0.015, 0.06, sqrt(max(1.0 - up * up, 0.0)) / max(up, 0.01));
+    float under = P.y - ground.y; // how deep the ground is under the surface
     float highest = 0.0, risen = 0.0;
     if (under < 30.0 && uSolid < 0.5 && uWaves > 0.5) {
-        risen = swash(at, highest) * level * beach;
+        // Where the waves run up the sand: found on the sand itself, which is where the surface meets it.
+        // Only up ground that rises out of the water: not onto a flat rock just above it. Water drawn in Blender ends
+        // where it was drawn to, and there a level triangle in the sand would stay dry between wet ones.
+        float rising = vStrip.z < -0.5 ? 1.0 : smoothstep(0.003, 0.012, sqrt(max(1.0 - up * up, 0.0)) / max(up, 0.01));
+        risen = swash(ground.xz, highest) * level * mix(rising, 1.0, smoothstep(-1.0, 0.0, under));
+        highest *= level * mix(rising, 1.0, smoothstep(-1.0, 0.0, under));
+        if (vStrip.z < -0.5) {
+            // Drawn in Blender: its Waves weight says how far up they run, down to none at its outer edge.
+            risen *= vStrip.x;
+            highest *= vStrip.x;
+        }
+    }
+    // Past the game's own water it's drawn over everything in front too, so the waves can run up the sand: what's
+    // above the surface and dry, such as someone standing in it, isn't touched, nor is a drop to lower ground (a
+    // pool's rim above the sea).
+    // Past the game's own water it only goes on where the ground stays just under the surface, as at a shore it
+    // stopped short of, and fades out softly where the ground drops away.
+    float goesOn = vStrip.z > 0.0 ? 1.0 - smoothstep(2.0, 4.0, under) : 1.0;
+    if (uSolid < 0.5 && (under + highest <= 0.0 || goesOn <= 0.0)) {
+        discard;
     }
     float shallow = under + risen * (1.0 - smoothstep(0.0, 30.0, under));
     float straight = max(under, 0.0) * mix(12.0, 1.0, beach);
     shallow = max(shallow, 0.0) * mix(12.0, 1.0, beach) + min(shallow, 0.0);
 
-    if (uWash > 0.5) {
-        // Where the sand is higher than the water: only what washes up.
-        highest *= level * beach;
-        // It reaches just into the water, so no dry line is left between the two.
-        if (under > 0.4 || under + highest <= 0.0 || highest < 0.01) {
-            discard;
-        }
-        // Soft at the sides and ends of the strip it's drawn on, where the next one takes over.
-        float edges = (1.0 - smoothstep(0.6, 1.0, abs(vStrip.x))) * smoothstep(-220.0, -90.0, vStrip.y) *
-                      (1.0 - smoothstep(vStrip.z + 90.0, vStrip.z + 220.0, vStrip.y));
-        float wet = 1.0 - 0.13 * smoothstep(0.0, 2.0, under + highest);
-        vec3 film = throughWater(clear, max(shallow, 0.0)) * wet;
-        if (shallow > 0.0) {
-            vec3 sheen = mix(uHorizon, uZenith, 0.4);
-            film = mix(film, sheen, uLook.z * 0.4 * pow(1.0 - clamp(look.y, 0.0, 1.0), 3.0) * smoothstep(0.0, 2.0, shallow) *
-                                       smoothstep(0.0, 4.0, -under));
-            film = mix(film, white(), foam(at, shallow, 0.0, level, grain));
-        }
-        oColor = vec4(mix(picture, film, 1.0 - vFog), edges);
-        return;
-    }
     vec2 slope = ripple(at, 150.0, 0.3, 30.0, grain) * 0.5 + ripple(at, 64.0, -0.45, 24.0, grain) * 0.8 +
                  ripple(at, 31.0, 0.6, 17.0, grain) * 0.9 + ripple(at, 13.0, -0.8, 11.0, grain) * 0.7;
-    slope *= uLook.y * 0.24;
+    slope *= uLook.y * 0.24 * smoothstep(0.0, 4.0, shallow);
     vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
 
     // The ground under it, shifted by the ripples.
     vec2 uv = here;
-    float deep = vPos.y - mix(uEye.y, vPos.y, bottom / away);
-    vec3 bent = onScreen(vPos + vec3(normal.x, 0.0, normal.z) * clamp(deep, 0.0, 60.0) * 1.2);
+    float deep = P.y - mix(uEye.y, P.y, bottom / away);
+    vec3 bent = onScreen(P + vec3(normal.x, 0.0, normal.z) * clamp(deep, 0.0, 60.0) * 1.2);
     float bentBottom = behind(bent.xy);
     if (inside(bent.xy) > 0.0 && bentBottom > away && uSolid < 0.5) {
         uv = bent.xy;
-        deep = vPos.y - mix(uEye.y, vPos.y, bentBottom / away);
+        deep = P.y - mix(uEye.y, P.y, bentBottom / away);
     }
+    // Where waterfalls come down, and which way is off them. All of them count, the nearest most: going by the nearest
+    // alone would draw a line halfway between two.
+    float fall = 1e6, tall = 1e6, all = 0.0;
+    vec2 dir = vec2(0.0);
+    for (int i = 0; i < uFallCount; i++) {
+        vec2 off = P.xz - uFalls[i].xz;
+        float off2d = length(off), d = off2d + abs(P.y - uFalls[i].y) * 4.0;
+        float counts = exp(-d / 90.0);
+        fall = min(fall, d);
+        // Only the pool it falls into, not the water that pool spills into.
+        tall = min(tall, uFalls[i].w > 200.0 ? off2d + max(abs(P.y - uFalls[i].y) - 12.0, 0.0) * 200.0 : 1e6);
+        dir += off / max(off2d, 20.0) * counts;
+        all += counts;
+    }
+    dir /= max(all, 1e-12);
     deep = mix(clamp(deep + max(shallow, 0.0) - max(under, 0.0) * mix(12.0, 1.0, beach), 0.0, 3000.0), 150.0, uSolid);
-    vec3 color = throughWater(texture(uClear, uv).rgb, deep);
+    // The pool under a tall waterfall is kept clear by the fresh water: its bottom shows, however deep.
+    float fresh = 1.0 - smoothstep(900.0, 1800.0, tall);
+    vec3 color = throughWater(texture(uClear, uv).rgb, deep * mix(1.0, 0.04, fresh));
     color = mix(color, picture, uPainted);
 
     vec3 r = reflect(-look, normal);
     r = normalize(vec3(r.x, max(r.y, 0.02), r.z));
-    vec4 mirror = mirrored(vPos, r);
     float shows = 0.04 + 0.96 * pow(1.0 - clamp(dot(look, normal), 0.0, 1.0), 3.5);
     shows *= uLook.z * 1.6 * max(smoothstep(0.0, 25.0, under), uSolid);
-    color = mix(color, mirror.rgb, clamp(shows, 0.0, 0.95));
-
-    // Sparkles with a crisp edge, in a soft shine. The smallest ripples only matter here: they break the sun up.
-    vec2 fine = (ripple(at, 8.5, 1.1, 10.0, grain) + ripple(at, 4.7, -0.2, 8.0, grain)) * uLook.y * 0.3;
-    vec3 rough = reflect(-look, normalize(normal + vec3(-fine.x, 0.0, -fine.y)));
-    float sun = max(dot(r, uToSun), 0.0);
-    float sparkle = smoothstep(0.988, 0.992, dot(rough, uToSun)) + pow(sun, 40.0) * 0.1;
-    color += mix(uSun.rgb, vec3(dot(uSun.rgb, vec3(0.34))), 0.3) * uSun.a * sparkle * (1.0 - mirror.a) *
-             smoothstep(0.0, 0.12, uToSun.y) * max(smoothstep(0.0, 10.0, under), uSolid);
-
-    color *= mix(0.87 + 0.13 * smoothstep(0.0, 30.0, under), 1.0, uSolid);
-    if (uSolid < 0.5) {
-        color = mix(color, white(), foam(at, shallow, straight, level, grain));
+    if (shows > 0.002) {
+        vec4 mirror = mirrored(P, r);
+        // Tall waterfalls are drawn after the water: their light in it, broken up by the ripples.
+        float bright = 0.0;
+        for (int i = 0; i < uFallCount; i++) {
+            vec2 to = uFalls[i].xz - P.xz;
+            float t = dot(to, r.xz) / max(dot(r.xz, r.xz), 1e-4), up = P.y + r.y * t;
+            if (uFalls[i].w > 200.0 && t > 0.0) {
+                bright = max(bright, (1.0 - smoothstep(60.0, 190.0, length(to - r.xz * t))) *
+                                         (1.0 - smoothstep(0.7, 1.0, (up - uFalls[i].y) / uFalls[i].w)));
+            }
+        }
+        mirror.rgb = mix(mirror.rgb, white() * vec3(0.72, 0.95, 0.97), bright * 0.85);
+        color = mix(color, mirror.rgb, clamp(shows, 0.0, 0.95));
+        // Sparkles with a crisp edge, in a soft shine. The smallest ripples only matter here: they break the sun up.
+        vec2 fine = (ripple(at, 8.5, 1.1, 10.0, grain) + ripple(at, 4.7, -0.2, 8.0, grain)) * uLook.y * 0.3;
+        vec3 rough = reflect(-look, normalize(normal + vec3(-fine.x, 0.0, -fine.y)));
+        float sun = max(dot(r, uToSun), 0.0);
+        float sparkle = smoothstep(0.988, 0.992, dot(rough, uToSun)) + pow(sun, 40.0) * 0.1;
+        color += mix(uSun.rgb, vec3(dot(uSun.rgb, vec3(0.34))), 0.3) * uSun.a * sparkle * (1.0 - mirror.a) *
+                 smoothstep(0.0, 0.12, uToSun.y) * max(smoothstep(0.0, 10.0, under), uSolid);
     }
-    oColor = vec4(mix(picture, color, 1.0 - vFog), 1.0);
+    if (uSolid < 0.5) {
+        // Wet: darker where the water is shallow, and on the sand a wave left behind.
+        color *= 1.0 - 0.13 * smoothstep(0.0, 2.0, under + highest) * (1.0 - smoothstep(0.0, 30.0, under));
+        if (shallow > 0.0 && under < 0.0) {
+            // A thin sheet running up the sand shows the sky.
+            vec3 sheen = mix(uHorizon, uZenith, 0.4);
+            color = mix(color, sheen, uLook.z * 0.4 * pow(1.0 - clamp(look.y, 0.0, 1.0), 3.0) *
+                                         smoothstep(0.0, 2.0, shallow) * smoothstep(0.0, 4.0, -under));
+        }
+        color = mix(color, white(), foam(ground.xz, shallow, straight, level, grain,
+                                         sqrt(max(1.0 - up * up, 0.0)) / max(up, 0.01)));
+    }
+
+    // Where a waterfall comes down, the water churns white, and the foam drifts off it in patches that thin out.
+    if (fall < 700.0 && uSolid < 0.5) {
+        // Boiling right under it, ragged at its edge.
+        float boil = hills(P.xz / 34.0 + vec2(uTime * 0.9, -uTime * 0.7)).x * hills(P.xz / 75.0 - uTime * 0.35).x;
+        float churn = 1.0 - smoothstep(40.0, 190.0, fall + (boil - 0.3) * 140.0);
+        // Patches pushed outwards: two layers, each fading out as it has gone far enough and back in from where it
+        // started, so it keeps going without stretching.
+        float streaks = 0.0;
+        for (int k = 0; k < 2; k++) {
+            float age = fract(uTime * 0.12 + float(k) * 0.5);
+            vec2 p = P.xz - dir * age * 110.0 + float(k) * 31.7;
+            float patches = hills(p / 48.0).x * 0.6 + hills(p / 17.0 + 5.3).x * 0.4;
+            streaks += smoothstep(0.58, 0.74, patches) * (1.0 - abs(age * 2.0 - 1.0));
+        }
+        streaks *= 1.0 - smoothstep(150.0, 600.0, fall);
+        float deepEnough = smoothstep(0.0, 6.0, under); // not on the dry rocks round it
+        // Chaotic: foam thrown about in torn clumps, with the water showing between them.
+        // Two layers again, each soon starting over, or going outwards would draw it into swirls.
+        float torn = 0.0;
+        for (int k = 0; k < 2; k++) {
+            float turn = uTime * 0.55 + float(k) * 0.5, age = fract(turn);
+            vec2 c = P.xz - dir * age * 42.0 + vec2(chance(vec2(floor(turn), k)), chance(vec2(k, floor(turn)))) * 900.0;
+            c += (vec2(hills(c / 15.0).x, hills(c / 15.0 + 17.0).x) - 0.5) * 9.0;
+            float clumps = hills(c / 17.0).x * 0.42 + hills(c / 7.5).x * 0.33 +
+                           hills(c / 3.2).x * 0.25 * (1.0 - smoothstep(1.0, 3.0, grain));
+            torn += clumps * (1.0 - abs(age * 2.0 - 1.0));
+        }
+        float near = 1.0 - smoothstep(45.0, 165.0, fall + (boil - 0.3) * 60.0);
+        torn = smoothstep(0.66 - 0.44 * near, 0.86 - 0.36 * near, torn) * smoothstep(0.0, 0.3, near);
+        float froth = max(mix(churn * 0.3, 0.95, torn), streaks * 0.5) * deepEnough;
+        // Full of air: not as clear as still water.
+        color = mix(color, throughWater(clear, 400.0), 0.5 * (1.0 - smoothstep(60.0, 220.0, fall)) * deepEnough);
+        color = mix(color, white(), clamp(froth, 0.0, 0.95));
+    }
+    color = mix(picture, mix(clear, color, goesOn), 1.0 - fog);
+    if (uUnder > 0.0) {
+        // Lower water, seen from inside a pool above it.
+        color = mix(color, within(color, P - uEye, length(P - uEye)), lens(P - uEye));
+    }
+    oColor = vec4(color, 1.0);
 }
 )GLSL";
 
@@ -1425,7 +1594,8 @@ struct WaterGl {
     bool tried = false;
     GLuint program = 0, vao = 0, vbo = 0;
     GLuint typicalProgram = 0, smoothProgram = 0;
-    GLuint clear = 0;             // the picture without water
+    GLuint clear = 0;             // the picture without water, before the first water of a picture
+    GLuint now = 0;               // the picture just before water laid later in the same picture
     GLuint few = 0, typical = 0;  // the water in 64 x 64 points, and its average colour over the last moments
     int width = 0, height = 0;
     unsigned int frame = 0;
@@ -1472,7 +1642,8 @@ bool InitWater() {
         const int size = tex == &sWater.few ? 64 : 1;
         glGenTextures(1, tex);
         glBindTexture(GL_TEXTURE_2D, *tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, size, size, 0, GL_RGBA, GL_FLOAT, nullptr);
+        const std::vector<float> nothing(size * size * 4, 0.0f);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, size, size, 0, GL_RGBA, GL_FLOAT, nothing.data());
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, size > 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     }
@@ -1511,7 +1682,7 @@ void FindTypicalWater(const WaterFrame& frame) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sWater.typical, 0);
     glViewport(0, 0, 1, 1);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); // alpha: how much was seen
     glUseProgram(sWater.smoothProgram);
     // Right away when water comes into view again after a while, such as in a new place.
     const unsigned int now = GetPostFxSettings().worldFrame;
@@ -1535,15 +1706,108 @@ bool GfxRenderingAPIOGL::PrepareWater(int fbId, bool first) {
     }
     if (sWater.width != w || sWater.height != h) {
         MakeTexture(sWater.clear, w, h);
+        MakeTexture(sWater.now, w, h);
         sWater.width = w;
         sWater.height = h;
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sFx.fbo);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sWater.clear, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, first ? sWater.clear : sWater.now,
+                           0);
     glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     return true;
 }
+
+namespace {
+
+// A triangle that fills the view, a little in front of the camera.
+void DrawWithinWater(const WaterFrame& frame) {
+    // The view's directions: the matrix's columns for x, y and w, turned around.
+    const float(&m)[4][4] = frame.matrix;
+    float a[3][3];
+    for (int c = 0; c < 3; c++) {
+        a[0][c] = m[c][0], a[1][c] = m[c][1], a[2][c] = m[c][3];
+    }
+    const auto cross = [](const float* p, const float* q, float* out) {
+        out[0] = p[1] * q[2] - p[2] * q[1], out[1] = p[2] * q[0] - p[0] * q[2], out[2] = p[0] * q[1] - p[1] * q[0];
+    };
+    float inverse[3][3];
+    cross(a[1], a[2], inverse[0]), cross(a[2], a[0], inverse[1]), cross(a[0], a[1], inverse[2]);
+    const float size = a[0][0] * inverse[0][0] + a[0][1] * inverse[0][1] + a[0][2] * inverse[0][2];
+    if (fabsf(size) < 1e-12f) {
+        return;
+    }
+    std::vector<WaterFrame::Corner> corners;
+    for (const auto& [x, y] : { std::pair{ -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f } }) {
+        WaterFrame::Corner corner{};
+        for (int c = 0; c < 3; c++) {
+            corner.pos[c] = frame.eye[c] + 100.0f * (inverse[0][c] * x + inverse[1][c] * y + inverse[2][c]) / size;
+        }
+        corners.push_back(corner);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(corners.size() * sizeof(WaterFrame::Corner)), corners.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)corners.size());
+    glEnable(GL_DEPTH_TEST);
+}
+
+// Water drawn in Blender. The first time in a picture the whole shape (stencil 0x80 where it shows); each time the
+// game's own water of that moment is marked (0x01) and put back to the ground outside the shape, and where it was
+// drawn over the shape, the shape goes there again.
+template <typename At> void DrawWaterShape(const WaterField& field, const WaterFrame& frame, const At& at) {
+    static std::vector<WaterFrame::Corner> shape;
+    shape.resize(field.shape.size());
+    for (size_t i = 0; i < shape.size(); i++) {
+        const auto& corner = field.shape[i];
+        shape[i] = { { corner[0], corner[1], corner[2] }, { corner[3], 0.0f, -1.0f } };
+    }
+    const auto upload = [](const std::vector<WaterFrame::Corner>& corners) {
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(corners.size() * sizeof(WaterFrame::Corner)), corners.data(),
+                     GL_STREAM_DRAW);
+    };
+    // As high as the waves run up the sand (swash in kWaterFs), where they may.
+    glUniform1f(at("uLift"), field.waves ? 18.0f : 0.0f);
+    glEnable(GL_STENCIL_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glStencilMask(frame.layer == 0 ? 0xFF : 0x01);
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    if (frame.layer == 0) {
+        glStencilMask(0x80);
+        glStencilFunc(GL_ALWAYS, 0x80, 0x80);
+        upload(shape);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)shape.size());
+    }
+    if (!frame.corners.empty()) {
+        upload(frame.corners);
+        glUniform1f(at("uErase"), 1.0f);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glStencilMask(0x01);
+        glStencilFunc(GL_ALWAYS, 0x01, 0x01);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.corners.size());
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+        glStencilMask(0x00);
+        glStencilFunc(GL_EQUAL, 0x01, 0x81);
+        if (frame.layer > 0) {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, sWater.now);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.corners.size());
+        glUniform1f(at("uErase"), 0.0f);
+        if (frame.layer > 0) {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, sWater.clear);
+            glStencilFunc(GL_EQUAL, 0x81, 0x81);
+            upload(shape);
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)shape.size());
+        }
+    }
+    glStencilMask(0xFF);
+    glDisable(GL_STENCIL_TEST);
+}
+
+} // namespace
 
 void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) {
     const FramebufferOGL& fb = mFrameBuffers[fbId];
@@ -1559,7 +1823,9 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
     glBindBuffer(GL_ARRAY_BUFFER, sWater.vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(frame.corners.size() * sizeof(WaterFrame::Corner)), frame.corners.data(),
                  GL_STREAM_DRAW);
-    FindTypicalWater(frame);
+    if (frame.layer == 0) {
+        FindTypicalWater(frame); // once a picture, or water laid later in it looks different
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
     glViewport(view[0], view[1], view[2], view[3]);
     glEnable(GL_SCISSOR_TEST);
@@ -1590,6 +1856,7 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
     glUniform1f(at("uPainted"), field.painted);
     glUniform1f(at("uSolid"), frame.solid ? 1.0f : 0.0f);
     glUniform1f(at("uTropical"), field.tropical ? 1.0f : 0.0f);
+    glUniform1f(at("uPoison"), field.poison);
     glUniform1f(at("uWaves"), field.waves ? 1.0f : 0.0f);
     glUniform4f(at("uLook"), field.darkness, field.ripples, field.reflections, field.foam);
     glUniform4f(at("uSun"), field.sun[0], field.sun[1], field.sun[2], field.glints * 2.0f);
@@ -1597,16 +1864,373 @@ void GfxRenderingAPIOGL::DrawWater(int fbId, const WaterField& field, const Wate
     glUniform3fv(at("uLight"), 1, field.light);
     glUniform3fv(at("uZenith"), 1, field.zenith);
     glUniform3fv(at("uHorizon"), 1, field.horizon);
-    glUniform1f(at("uWash"), 0.0f);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.corners.size());
-    if (!frame.shore.empty()) {
-        glUniform1f(at("uWash"), 1.0f);
-        glDisable(GL_DEPTH_TEST); // the sand in front of it is what it washes over
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(frame.shore.size() * sizeof(WaterFrame::Corner)), frame.shore.data(),
+    float falls[WaterFrame::kFalls][4];
+    for (size_t i = 0; i < frame.falls.size(); i++) {
+        std::copy(frame.falls[i].begin(), frame.falls[i].end(), falls[i]);
+    }
+    glUniform1i(at("uFallCount"), (GLint)frame.falls.size());
+    if (!frame.falls.empty()) {
+        glUniform4fv(at("uFalls"), (GLsizei)frame.falls.size(), &falls[0][0]);
+    }
+    glUniform1f(at("uErase"), 0.0f);
+    glUniform1f(at("uLift"), 0.0f);
+    glUniform1f(at("uUnder"), frame.under);
+    glUniform1f(at("uWithin"), 0.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    const auto within = [&]() {
+        glUniform1f(at("uWithin"), 1.0f);
+        DrawWithinWater(frame);
+        glUniform1f(at("uWithin"), 0.0f);
+    };
+    if (frame.under > 0.0f) {
+        within(); // the surface is further than all of it
+    }
+    // From just above, over the surface: the lower part of the picture is in the water first.
+    const bool dips = frame.under <= 0.0f && frame.under > -20.0f;
+    if (frame.custom) {
+        DrawWaterShape(field, frame, at);
+        if (dips) {
+            within();
+        }
+        return;
+    }
+    // All of it in one go: the game's own triangles first, then the strips past their edges. Each spot is drawn once
+    // (stencil bit 1: this time), and all the water in a picture sees the ground as it was before the first of it
+    // (bit 0x80: water was laid there before, so the picture there has it; the ground is sWater.clear). Where none
+    // was, the ground is the picture just before this water, with whatever was drawn since the first.
+    const std::vector<WaterFrame::Corner>& all = frame.shore.empty() ? frame.corners : frame.shore;
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(all.size() * sizeof(WaterFrame::Corner)), all.data(), GL_STREAM_DRAW);
+    glEnable(GL_STENCIL_TEST);
+    glStencilMask(frame.layer == 0 ? 0xFF : 0x7F);
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glStencilMask(0xFF);
+    // The game's own behind what's in front of it; past its edges over everything, as the waves run up the sand.
+    const auto draw = [&]() {
+        glEnable(GL_DEPTH_TEST);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.corners.size());
+        if (all.size() > frame.corners.size()) {
+            glDisable(GL_DEPTH_TEST);
+            glDrawArrays(GL_TRIANGLES, (GLint)frame.corners.size(), (GLsizei)(all.size() - frame.corners.size()));
+        }
+    };
+    if (frame.layer > 0) {
+        glStencilFunc(GL_EQUAL, 0x80, 0x81);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_INCR); // 0x80 -> 0x81
+        draw();
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, sWater.now);
+    }
+    glStencilFunc(GL_EQUAL, 0x00, 0x81);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT); // 0 -> 0xFF
+    draw();
+    glDisable(GL_STENCIL_TEST);
+    if (dips) {
+        within();
+    }
+}
+
+namespace {
+
+// Water coming down: strands that stretch as they get faster, over a sheet that bulges with them.
+#define FALL_GLSL R"GLSL(
+uniform float uTime;
+uniform float uHigh; // from its top to the water below
+uniform float uWide;
+float chance(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+float hills(vec2 p) {
+    vec2 i = floor(p), f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return mix(mix(chance(i), chance(i + vec2(1.0, 0.0)), u.x),
+               mix(chance(i + vec2(0.0, 1.0)), chance(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+// Strands `wide` across. since: how long it has been falling.
+float strands(float across, float since, float wide, float often, float own) {
+    across += (hills(vec2(since * 0.25 + own, across / 90.0)) - 0.5) * wide * 0.8;
+    return hills(vec2(across / wide + own * 7.3, (since - uTime * 12.0) * often + own));
+}
+)GLSL"
+
+const char* kFallVs = POSTFX_GLSL_VERSION FALL_GLSL R"GLSL(
+in vec3 aCorner;
+in vec3 aStrip;
+uniform mat4 uMatrix;
+uniform vec4 uDepthRow;
+uniform vec3 uEye;
+uniform vec2 uFog;
+uniform vec2 uOut;
+uniform float uBulge;
+out vec3 vPos;
+out float vFog;
+out vec3 vStrip;
+void main() {
+    vStrip = aStrip;
+    // Thicker in the middle, with lumps that come down with the water.
+    float side = clamp(aStrip.x / max(uWide, 1.0) * 2.0 - 1.0, -1.0, 1.0);
+    float lumps = strands(aStrip.x, aStrip.z, 46.0, 0.22, 1.0) * 0.6 + strands(aStrip.x, aStrip.z, 17.0, 0.34, 2.0) * 0.4;
+    float far = uBulge * smoothstep(0.0, min(uHigh * 0.4, 200.0), aStrip.y) *
+                (sqrt(max(1.0 - side * side, 0.0)) * 0.6 + (lumps - 0.3) * 1.2);
+    vPos = aCorner + vec3(uOut.x, 0.0, uOut.y) * max(far, 0.0);
+    vec4 pos = vec4(mix(vPos, uEye, 0.0005), 1.0);
+    gl_Position = uMatrix * pos;
+    vFog = clamp(dot(uDepthRow, pos) / max(gl_Position.w, 0.001) * uFog.x + uFog.y, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kFallFs = POSTFX_GLSL_VERSION FALL_GLSL R"GLSL(
+in vec3 vPos;
+in float vFog;
+in vec3 vStrip;
+uniform float uFoot; // the height of the water it lands in
+uniform float uKind; // 0: falling water, 1: only its depth, 2: splashes, 3: the body of a low fall
+uniform vec3 uEye;
+uniform vec2 uOut;
+uniform vec3 uLight;
+uniform vec3 uFogColor;
+uniform mat4 uMatrix;
+uniform float uUnder; // how far under water the eye is (less than 0: above it)
+out vec4 oColor;
+
+// lens() in kWaterFs: the part of the picture that is under water shows no waterfall. Only the bit of it that reaches
+// below the surface would be seen, as a bright band.
+float lens(vec3 to) {
+    if (uUnder < -20.0) {
+        return 0.0;
+    }
+    float ahead = length(to) / max((uMatrix * vec4(uEye + to, 1.0)).w, 0.001);
+    vec3 p = to / max(length(to), 0.001) * ahead * 14.0;
+    float wave = (hills((uEye + p * 3.0).xz / 22.0 + uTime * 0.5) - 0.5) * 2.5;
+    return smoothstep(-1.4, 1.4, uUnder - p.y + wave);
+}
+
+void main() {
+    float dry = 1.0 - lens(vPos - uEye);
+    if (uKind > 0.5 && uKind < 1.5) {
+        if (uUnder > 0.0 && dry > 0.0) {
+            discard; // still above water there
+        }
+        oColor = vec4(0.0);
+        return;
+    }
+    if (dry <= 0.0 || (uUnder > 0.0 && vPos.y < uFoot)) {
+        discard;
+    }
+    vec3 white = min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75) * 1.2, vec3(1.0));
+    // The foam it lands in (white() in kWaterFs): it ends in just that colour, or there would be a line between them.
+    vec3 foam = min(mix(uLight, vec3(dot(uLight, vec3(0.34))), 0.75), vec3(1.0)) * 0.96;
+    float above = vPos.y - uFoot, join = clamp(uHigh * 0.3, 8.0, 80.0);
+    if (uKind > 1.5 && uKind < 2.5) {
+        // A splash: thrown up, torn apart as it comes down.
+        float own = floor((vStrip.x + 4.0) / 8.0), age = vStrip.z;
+        vec2 p = vec2(vStrip.x - own * 8.0, vStrip.y);
+        float torn = hills(p * 2.1 + own * 3.7 + vec2(0.0, -age * 1.5)) * 0.6 + hills(p * 5.3 + own * 1.3) * 0.4;
+        float there = smoothstep(0.0, 0.35, 1.0 - length(p) - (1.0 - torn) * mix(0.5, 1.1, age));
+        float shows = there * smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.5, 1.0, age)) * 0.75 *
+                      smoothstep(0.0, join * 0.8, above + (torn - 0.5) * join * 0.5);
+        oColor = vec4(mix(mix(foam, white * mix(0.9, 1.0, torn), smoothstep(0.0, join * 1.5, above)), uFogColor, vFog), shows * dry);
+        return;
+    }
+    float across = vStrip.x, fallen = vStrip.y, since = vStrip.z;
+    float low = 1.0 - smoothstep(60.0, 250.0, uHigh);
+    float broad = strands(across, since, 46.0, 0.22, 1.0), narrow = strands(across, since, 17.0, 0.34, 2.0);
+    float fine = strands(across, since, 6.5, 0.45, 3.0), hair = strands(across, since, 2.6, 0.6, 6.0);
+    float n = mix(broad * 0.40 + narrow * 0.35 + fine * 0.25, broad * 0.22 + narrow * 0.26 + fine * 0.28 + hair * 0.24, low);
+    // More comes over some places of the edge than over others.
+    float much = hills(vec2(across / 38.0, uTime * 0.07)) * 0.6 + hills(vec2(across / 13.0 + 9.0, uTime * 0.11)) * 0.4;
+    // Rocks at the edge split it: less and less there, right down to the bare rock.
+    float split = hills(vec2(across / 24.0 + 31.0, 2.5)) * 0.65 + hills(vec2(across / 8.0 + 57.0, 4.5)) * 0.35;
+    float bare = (1.0 - smoothstep(0.25, 0.42, split + (narrow - 0.5) * 0.16)) * mix(0.35, 1.0, low);
+    n += (much - 0.5) * 0.34 * low - bare * 0.22;
+    float down = clamp(fallen / max(uHigh, 1.0), 0.0, 1.0);
+    if (uKind > 2.5) {
+        // Deep and dark where the strands part, lighter as it fills with air on its way down.
+        vec3 deep = white * mix(vec3(0.13, 0.36, 0.40), vec3(0.42, 0.66, 0.70), smoothstep(0.15, 1.0, down + (n - 0.5) * 0.9));
+        float lump = hills(vec2(across / 15.0, uTime * 1.1));
+        deep = mix(foam, deep * (0.8 + 0.4 * narrow), smoothstep(0.0, join * 1.3, above - lump * join * 0.4));
+        // Solid down to the water: the rock would show as a dark line.
+        oColor = vec4(mix(deep, uFogColor, vFog), smoothstep(-19.0, -8.0, fallen) * dry);
+        return;
+    }
+    float thick = smoothstep(0.30, 0.64, n + mix(-0.10, 0.10, down) * low);
+    // Ragged at the sides, more so further down.
+    float rag = strands(across * 0.2, since, 30.0, 0.35, 4.0) * 0.6 + strands(across * 0.5, since, 9.0, 0.8, 5.0) * 0.4;
+    float most = (min(uWide * 0.16, 75.0) * smoothstep(0.0, 500.0, fallen) + 3.0);
+    float sides = smoothstep(0.0, 2.0 + most * 0.45, min(across, uWide - across) - rag * most);
+    vec3 color = white * mix(mix(vec3(0.60, 0.77, 0.82), vec3(0.50, 0.72, 0.76), low), vec3(1.0, 1.0, 0.985), thick);
+    // Glassy where it bends over the top; white in strands that reach up unevenly; all spray at the foot.
+    float begun = smoothstep(0.0, min(uHigh * 0.6, 90.0), fallen);
+    float glass = 1.0 - smoothstep(0.0, 1.0, begun * 1.3 + (n - 0.5) * 2.0);
+    color = mix(color, white * vec3(0.24, 0.52, 0.55), glass * 0.85);
+    float foot = smoothstep(mix(0.8, 0.7, low), 1.0, down + (n - 0.5) * 0.3);
+    color = mix(color, white, foot * 0.7);
+    if (low > 0.0) {
+        // Round: the strands have a lit and a shaded side, and the bend mirrors the sky where it is seen flat.
+        float next = strands(across + 2.5, since, 17.0, 0.34, 2.0) * 0.5 + strands(across + 2.5, since, 6.5, 0.45, 3.0) * 0.5;
+        float slope = clamp((next - narrow * 0.5 - fine * 0.5) * 3.0, -1.0, 1.0);
+        float over = smoothstep(-30.0, uHigh * 0.7, fallen); // how far it has bent down
+        vec3 up = normalize(vec3(uOut.x * over * 1.6, 1.0 - over * 0.8, uOut.y * over * 1.6) +
+                            vec3(-uOut.y, 0.0, uOut.x) * slope * 0.6);
+        vec3 eye = normalize(uEye - vPos);
+        float flat0 = pow(1.0 - clamp(dot(up, eye), 0.0, 1.0), 4.0);
+        color *= 1.0 + (slope * 0.22 + (up.y - 0.55) * 0.18) * low;
+        color = mix(color, white * vec3(0.66, 0.82, 0.88), flat0 * 0.45 * glass * low);
+    }
+    // Thin water shows the rock behind it.
+    float shows = mix(0.62 + 0.36 * thick, 0.30 + 0.66 * thick, low * (1.0 - foot));
+    shows = mix(shows, 0.42 + 0.4 * thick, glass);
+    // On its way to the edge it comes out of the pool, little by little. Nothing shows through at the edge itself:
+    // the pool's surface ends there in a straight line, and so does the rock.
+    float over = 1.0 - smoothstep(5.0, 15.0, fallen + (split - 0.5) * 8.0);
+    float comes = smoothstep(-128.0, -45.0, fallen + (hills(vec2(across / 60.0, 7.0)) - 0.5) * 50.0 + (n - 0.5) * 30.0);
+    shows = fallen < 0.0 ? mix(0.80, 0.98, smoothstep(-40.0, -10.0, fallen)) * comes : max(shows, 0.98 * over);
+    float shore = 70.0 * (1.0 - smoothstep(-60.0, -8.0, fallen));
+    shows *= shore > 0.5 ? smoothstep(0.0, shore, min(across, uWide - across) - (n - 0.4) * 20.0) : 1.0;
+    float closes = mix(1.0, smoothstep(1.0, 0.55, fallen / max(uHigh, 1.0)), 0.6); // and joins up again below
+    shows *= 1.0 - 0.85 * bare * closes * smoothstep(2.0, 12.0, fallen);
+    shows *= sides;
+    // It goes over into the foam, higher up here than there.
+    float lump = hills(vec2(across / 15.0, uTime * 1.1)) * 0.6 + hills(vec2(across / 5.5, uTime * 2.3 + 8.0)) * 0.4;
+    color = mix(foam, color, smoothstep(0.0, join * 1.6, above - lump * join * 0.5));
+    shows *= smoothstep(0.0, join * (0.5 + lump), above - lump * join * 0.25);
+    oColor = vec4(mix(color, uFogColor, vFog), shows * dry);
+}
+)GLSL";
+
+GLuint sFallProgram = 0;
+bool sFallTried = false;
+
+} // namespace
+
+bool GfxRenderingAPIOGL::DrawsWaterfalls(int fbId) {
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    return fb.fbo != 0 && fb.has_depth_buffer && fb.msaa_level <= 1 && (!sFallTried || sFallProgram != 0);
+}
+
+void GfxRenderingAPIOGL::DrawWaterfalls(int fbId, const std::vector<Waterfall>& falls, const WaterField& field,
+                                        const WaterFrame& water) {
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    if (falls.empty() || !DrawsWaterfalls(fbId) || !Ready()) {
+        return;
+    }
+    GLint view[4];
+    glGetIntegerv(GL_VIEWPORT, view);
+    const SavedState saved;
+    if (!sFallTried) {
+        sFallTried = true;
+        if (sWater.tried || InitWater()) {
+            sFallProgram = LinkWater(kFallVs, kFallFs);
+        }
+    }
+    if (sFallProgram == 0 || sWater.vao == 0) {
+        return;
+    }
+    const int w = (int)fb.width, h = (int)fb.height;
+    CopyDepth(fb.fbo, w, h);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
+    glViewport(view[0], view[1], view[2], view[3]);
+    glEnable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glBindVertexArray(sWater.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, sWater.vbo);
+    glUseProgram(sFallProgram);
+    const auto at = [](const char* name) { return glGetUniformLocation(sFallProgram, name); };
+    glUniformMatrix4fv(at("uMatrix"), 1, GL_FALSE, &water.matrix[0][0]);
+    glUniform4fv(at("uDepthRow"), 1, water.depthRow);
+    glUniform3fv(at("uEye"), 1, water.eye);
+    glUniform2f(at("uFog"), water.fogMul, water.fogOffset);
+    glUniform3fv(at("uFogColor"), 1, water.fogColor);
+    glUniform3fv(at("uLight"), 1, field.light);
+    glUniform1f(at("uUnder"), water.under);
+    const float time = fmodf(water.time, 1000.0f);
+    glUniform1f(at("uTime"), time);
+    glUniform1f(at("uBulge"), 0.0f);
+    const auto draw = [](const std::vector<WaterFrame::Corner>& corners) {
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(corners.size() * sizeof(WaterFrame::Corner)), corners.data(),
                      GL_STREAM_DRAW);
-        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)frame.shore.size());
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)corners.size());
+    };
+    // The surfaces hide what is below them, such as the drop past a pool's edge. Only while this is drawn.
+    std::vector<WaterFrame::Corner> surfaces = water.corners;
+    for (const auto& corner : field.shape) {
+        surfaces.push_back({ { corner[0], corner[1], corner[2] } });
+    }
+    if (!surfaces.empty()) {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glDepthMask(GL_TRUE);
+        glUniform1f(at("uKind"), 1.0f);
+        draw(surfaces);
+    }
+    glDepthMask(GL_FALSE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    const auto chance = [](int n) {
+        uint32_t h = (uint32_t)n * 2654435761u;
+        h = (h ^ (h >> 15)) * 2246822519u;
+        return (float)((h ^ (h >> 13)) & 0xFFFF) / 65536.0f;
+    };
+    for (const Waterfall& fall : falls) {
+        const float high = fall.most[1] - fall.foot;
+        glUniform1f(at("uKind"), 0.0f);
+        glUniform1f(at("uHigh"), high);
+        glUniform1f(at("uFoot"), fall.foot);
+        glUniform1f(at("uWide"), fall.wide);
+        glUniform2fv(at("uOut"), 1, fall.out);
+        glUniform1f(at("uBulge"), std::clamp(high * 0.12f, 4.0f, 48.0f));
+        if (!fall.body.empty()) {
+            glUniform1f(at("uKind"), 3.0f);
+            glUniform1f(at("uBulge"), 0.0f);
+            glDepthMask(GL_TRUE);
+            draw(fall.body);
+            glDepthMask(GL_FALSE);
+            glUniform1f(at("uKind"), 0.0f);
+            glUniform1f(at("uBulge"), std::clamp(high * 0.12f, 4.0f, 48.0f));
+        }
+        draw(fall.corners);
+        // Splashes all along where it comes down, each somewhere else every time.
+        const float size = std::clamp(high * 0.22f, 9.0f, 60.0f);
+        const int count = (int)std::clamp(fall.wide / size * 4.5f, 8.0f, 160.0f);
+        std::vector<WaterFrame::Corner> splashes;
+        for (int i = 0; i < count; i++) {
+            const float lasts = (0.45f + 0.5f * chance(i * 7 + 1)) * (high < 200.0f ? 1.0f : 1.8f);
+            const float turn = time / lasts + chance(i * 7 + 2);
+            const int own = i * 131 + ((int)turn & 1023) * 977;
+            const float age = turn - floorf(turn), t = std::clamp((i + chance(own + 3) * 5.0f - 2.0f) / count, 0.0f, 1.0f);
+            const float forward = size * (chance(own + 4) * 1.5f - 0.35f + age * 0.8f);
+            const float big = size * (0.6f + 0.8f * chance(own + 5)) * (0.55f + 0.75f * age);
+            const float jump = size * (0.5f + 1.3f * chance(own + 6));
+            const float p[3] = { fall.landing[0][0] + (fall.landing[1][0] - fall.landing[0][0]) * t + fall.out[0] * forward,
+                                 fall.foot + jump * 4.0f * age * (1.0f - age) * 0.8f,
+                                 fall.landing[0][1] + (fall.landing[1][1] - fall.landing[0][1]) * t +
+                                     fall.out[1] * forward };
+            float rx = water.eye[2] - p[2], rz = p[0] - water.eye[0];
+            const float length = std::max(hypotf(rx, rz), 0.01f);
+            rx *= big / length;
+            rz *= big / length;
+            const auto corner = [&](float x, float y) {
+                return WaterFrame::Corner{ { p[0] + rx * x, p[1] + big * y, p[2] + rz * x }, { x + i * 8.0f, y, age } };
+            };
+            const WaterFrame::Corner q[4] = { corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1) };
+            for (const int k : { 0, 1, 2, 0, 2, 3 }) {
+                splashes.push_back(q[k]);
+            }
+        }
+        glUniform1f(at("uKind"), 2.0f);
+        glUniform1f(at("uBulge"), 0.0f);
+        draw(splashes);
+    }
+    if (!surfaces.empty()) {
+        glDepthMask(GL_TRUE);
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, sFx.depthFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb.fbo);
+        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
     }
 }
 
