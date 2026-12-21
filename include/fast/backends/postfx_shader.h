@@ -421,6 +421,15 @@ float3 surfaceStep(float2 uv, float3 pos, float depth, float2 px) {
     return ahead < behind ? worldAt(uv + px) - pos : pos - worldAt(uv - px);
 }
 
+// How far a pixel sticks out from what's on both sides of it, right and left (or down and up), in game units: 0 on any
+// surface, a lot in a gap between two blades of grass, where surfaceStep has nothing to go by.
+float standsApart(float2 uv, float2 px) {
+    float here = linearDepth(DEPTH(uv));
+    float ahead = abs(2.0 * linearDepth(DEPTH(uv + px)) - linearDepth(DEPTH(uv + 2.0 * px)) - here);
+    float behind = abs(2.0 * linearDepth(DEPTH(uv - px)) - linearDepth(DEPTH(uv - 2.0 * px)) - here);
+    return min(ahead, behind);
+}
+
 // The colour of light this bright: all other light, with as much of the main light as that takes. Light stops at full,
 // each colour by itself, as it did on the surface: an evening sun has more red than fits.
 float3 lightColour(float level, float without) {
@@ -463,6 +472,12 @@ float3 shadowTint(float2 uv) {
         // Where its triangles turn away from the light a model would shade itself in flat patches: start further out.
         // Not where the light still falls on them, however low: the foot of a wall would be lit through it.
         from += P[31].xyz * (30.0 * (1.0 - smoothstep(0.0, 0.06, facing)));
+    }
+    if (known) {
+        // In a gap a pixel wide the direction above is a guess, which can lead into the ground and make a black speck.
+        // Straight to the light instead: only what stands in the way makes a shadow there.
+        float apart = max(standsApart(uv, float2(px.x, 0.0)), standsApart(uv, float2(0.0, px.y)));
+        from = lerp(from, pos + P[31].xyz * texel * 4.0, smoothstep(0.5, 2.0, apart));
     }
     float4 place = shadowPlace(from);
     float shade = place.w > 1.5 ? 0.0 : 1.0 - lightReaching(place);
