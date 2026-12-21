@@ -63,14 +63,31 @@ bool Usable(const float* values, size_t count) {
 
 // What the plant looks like from afar, from a few points on each of its triangles. The tops count for more: they're
 // what shows above the other plants.
+static void LookOf(const GrassField& field, const GrassShape& shape, float out[3], float* sideOut, float* aboveOut);
+
 void LookFromAfar(const GrassField& field, GrassPlant& plant) {
+    plant.side = plant.above = 0.0f;
+    LookOf(field, plant.shape, plant.color, &plant.side, &plant.above);
+    for (int c = 0; c < 3; c++) {
+        plant.farMatch[c] = 1.0f;
+    }
+    if (plant.farShape.count > 0) {
+        float far[3];
+        LookOf(field, plant.farShape, far, nullptr, nullptr);
+        for (int c = 0; c < 3; c++) {
+            plant.farMatch[c] = far[c] > 0.01f ? std::clamp(plant.color[c] / far[c], 0.4f, 2.5f) : 1.0f;
+        }
+    }
+}
+
+static void LookOf(const GrassField& field, const GrassShape& shape, float out[3], float* sideOut, float* aboveOut) {
     constexpr float kPoints[7][3] = { { 0.333f, 0.333f, 0.334f }, { 0.6f, 0.2f, 0.2f },   { 0.2f, 0.6f, 0.2f },
                                       { 0.2f, 0.2f, 0.6f },       { 0.45f, 0.45f, 0.1f }, { 0.45f, 0.1f, 0.45f },
                                       { 0.1f, 0.45f, 0.45f } };
-    const GrassPicture* picture = plant.shape.picture >= 0 ? &field.pictures[plant.shape.picture] : nullptr;
+    const GrassPicture* picture = shape.picture >= 0 ? &field.pictures[shape.picture] : nullptr;
     float total = 0.0f, sum[3] = {};
-    for (uint32_t i = 0; i < plant.shape.count; i += 3) {
-        const GrassVertex* v = &field.vertices[plant.shape.first + i];
+    for (uint32_t i = 0; i < shape.count; i += 3) {
+        const GrassVertex* v = &field.vertices[shape.first + i];
         float u[3], w[3];
         for (int a = 0; a < 3; a++) {
             u[a] = v[1].pos[a] - v[0].pos[a];
@@ -98,8 +115,10 @@ void LookFromAfar(const GrassField& field, GrassPlant& plant) {
                     color[c] *= pixel[c] / 255.0f;
                 }
             }
-            plant.side += side / 7.0f;
-            plant.above += above / 7.0f;
+            if (sideOut != nullptr) {
+                *sideOut += side / 7.0f;
+                *aboveOut += above / 7.0f;
+            }
             const float height = at([](const GrassVertex& k) { return k.height; });
             const float weight = (side + above) * (0.1f + height);
             total += weight;
@@ -109,7 +128,7 @@ void LookFromAfar(const GrassField& field, GrassPlant& plant) {
         }
     }
     for (int c = 0; c < 3; c++) {
-        plant.color[c] = total > 0.0f ? sum[c] / total : 0.0f;
+        out[c] = total > 0.0f ? sum[c] / total : 0.0f;
     }
 }
 
@@ -188,6 +207,14 @@ bool ReadPlant(GrassField& field, GrassReader& in, uint32_t version) {
     const uint32_t other = version >= 7 ? in.Read<uint32_t>() : 0; // 1: with its own picture (or none), 2: the same
     if (other != 0) {
         in.Copy(&plant.farFrom, 1);
+        plant.farDensity = 1.0f;
+        if (version >= 8) {
+            in.Copy(&plant.farDensity, 1);
+            if (!Usable(&plant.farDensity, 1)) {
+                return false;
+            }
+            plant.farDensity = std::clamp(plant.farDensity, 0.0f, 1.0f);
+        }
         plant.farShape.picture = plant.shape.picture;
         float farTop, farReach;
         if (!Usable(&plant.farFrom, 1) || (other == 1 && !ReadPicture(field, in, plant.farShape.picture)) ||
@@ -248,7 +275,7 @@ bool ReadField(GrassField& field, GrassReader& in) {
         return false;
     }
     const uint32_t version = in.Read<uint32_t>();
-    if (version < 5 || version > 7) {
+    if (version < 5 || version > 8) {
         return false;
     }
     const uint32_t plants = in.Read<uint32_t>();
@@ -267,6 +294,7 @@ void Empty(GrassField& field) {
     field.ground = {};
     field.cells = {};
     field.reach = 1.0f;
+    field.swapReach = 1.0f;
     field.walker = {};
     field.generation++;
 }
@@ -362,6 +390,7 @@ void GrowGrass(GrassField& field, GrassCell& cell) {
                 copy.normal[a] = (int8_t)here([a](const GrassGroundCorner& k) { return (double)k.normal[a]; });
             }
             copy.tint[3] = 64; // as tall as modelled, for its size
+            copy.normal[3] = (int8_t)std::clamp(std::lround((level - 1.0) * 127.0), -127l, 127l);
             copy.ground[3] = c[0].light;
             cell.copies.push_back(copy);
         }
@@ -377,7 +406,7 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     frame.nearEnd = field.nearEnd * field.reach * field.lensReach;
     frame.farEnd = field.farEnd * field.reach * field.lensReach;
     // With too much in view, the simpler shapes also start closer by, but not right in front of the camera.
-    frame.farScale = std::max(field.reach, 0.4f) * field.lensReach;
+    frame.farScale = field.swapReach * field.lensReach;
     bool bare = true; // nothing grown yet: fill the whole view at once
     static std::vector<std::pair<float, uint32_t>> sSeen;
     sSeen.clear();
@@ -421,6 +450,7 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     // Nearest first: they are grown first, and hide what's behind them.
     std::sort(sSeen.begin(), sSeen.end());
     size_t grown = 0, drawn = 0;
+    bool anyFar = false;
     for (const auto& [distance, index] : sSeen) {
         GrassCell& cell = field.cells[index];
         if (cell.stamp == 0) {
@@ -437,8 +467,15 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
                                               [keep](const GrassCopy& copy) { return copy.rank < keep; });
         const uint32_t copies = (uint32_t)(end - cell.copies.begin());
         if (copies > 0) {
-            GrassRange range = { index, copies, true, false };
+            GrassRange range = { index, copies, copies, true, false };
             if (plant.farShape.count > 0) {
+                anyFar = true;
+                // Sorted by rank, and the far shape leaves out those above its density.
+                range.farCopies = (uint32_t)(std::partition_point(cell.copies.begin(), end,
+                                                                  [&plant](const GrassCopy& copy) {
+                                                                      return copy.rank < plant.farDensity;
+                                                                  }) -
+                                             cell.copies.begin());
                 float square = 0.0f; // to its furthest corner
                 for (int a = 0; a < 3; a++) {
                     const float away = std::max(frame.eye[a] - cell.low[a], cell.high[a] - frame.eye[a]);
@@ -449,14 +486,24 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
                 range.away = std::sqrt(square) > swap * 0.85f;
             }
             frame.ranges.push_back(range);
-            drawn += (size_t)copies * ((range.close ? plant.shape.count : 0) + (range.away ? plant.farShape.count : 0));
+            drawn += (size_t)copies * (range.close ? plant.shape.count : 0) +
+                     (size_t)range.farCopies * (range.away ? plant.farShape.count : 0);
         }
     }
     // Little by little, so the edge of the grass never jumps.
+    // The far shape takes over closer by first; only then does the grass end closer by.
     if (drawn > kMostDrawn) {
-        field.reach = std::max(field.reach * 0.98f, 0.15f);
+        if (anyFar && field.swapReach > 0.05f) {
+            field.swapReach = std::max(field.swapReach * 0.98f, 0.05f);
+        } else {
+            field.reach = std::max(field.reach * 0.98f, 0.15f);
+        }
     } else if (drawn < kMostDrawn * 3 / 4) {
-        field.reach = std::min(field.reach * 1.01f, 1.0f);
+        if (field.reach < 1.0f) {
+            field.reach = std::min(field.reach * 1.01f, 1.0f);
+        } else {
+            field.swapReach = std::min(field.swapReach * 1.01f, 1.0f);
+        }
     }
 }
 

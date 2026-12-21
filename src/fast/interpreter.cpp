@@ -5028,7 +5028,14 @@ void Interpreter::DrawGrass() {
     static double sWindClock = 0.0;
     const auto now = std::chrono::steady_clock::now();
     const double passed = std::min(std::chrono::duration<double>(now - sLast).count(), 0.1);
-    sWindClock += passed * field.windSpeed;
+    // The moment a picture is made wobbles a little while the screen shows them evenly: the wind steps by the
+    // usual time between pictures, kept in line with the real clock, so it never jerks.
+    static double sStep = 1.0 / 60.0, sReal = 0.0, sShown = 0.0;
+    sStep += (passed - sStep) * 0.1;
+    sReal += passed;
+    const double step = std::max(sStep + (sReal - sShown) * 0.05, 0.0);
+    sShown += step;
+    sWindClock += step * field.windSpeed;
     StepWalker(field.walker, (float)passed);
     sLast = now;
     frame.time = field.windClock = (float)fmod(sWindClock, 10000.0);

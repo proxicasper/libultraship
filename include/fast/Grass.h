@@ -26,7 +26,7 @@ struct GrassCopy {
     float rank;        // 0..1 at random: far away, the plants with the highest ranks go first
     uint8_t tint[4];   // RGB: what its colour is multiplied with, 64 = 1; how far it's stretched upward, 64 = 1
     uint8_t ground[4]; // the ground's colour; 255: lit by the game, 0: its light is painted on
-    int8_t normal[4];  // the ground's
+    int8_t normal[4];  // the ground's; [3]: how much lighter or darker than the rest it was made, 127 = twice
 };
 
 // A plant's picture, shown where its alpha is at least half. Top row first.
@@ -44,6 +44,7 @@ struct GrassPlant {
     GrassShape shape;
     GrassShape farShape; // the simpler one drawn far away; count 0: none
     float farFrom;       // how far away that is, about: each plant has its own distance (kGrassVs)
+    float farDensity = 1.0f; // how many of the plants are left there, 0..1: those with the lowest rank
     float further;       // how many times further than usual it grows
     float rootBlend;       // how far up the ground's colour fades out; 0: none
     float density, smallest, largest, variation;
@@ -52,6 +53,7 @@ struct GrassPlant {
     float reach, top; // how far its corners are from its root, sideways and up
     // What it looks like from afar: its colour, and how much it covers seen from the side and from above, at size 1.
     float color[3], side, above;
+    float farMatch[3]; // what the far shape's colours are multiplied with, so it looks as bright as the plant
 };
 
 struct GrassGroundCorner {
@@ -106,6 +108,8 @@ struct GrassField {
     std::vector<GrassCell> cells;
     uint32_t stamps = 0;
     float reach = 1.0f; // how much of the distances below is used; less when too much is in view
+    float swapReach = 1.0f; // how much of their own distance plants with a far shape keep the plant itself: this
+                            // goes down first when too much is in view, as the far shape costs little
     // Set by the game every frame.
     float light[3] = { 1.0f, 1.0f, 1.0f };
     // The same light in parts, for ground that isn't flat: the light from everywhere, then two from a direction.
@@ -127,6 +131,7 @@ struct GrassField {
     GrassWalker walker;
     float windClock = 0.0f; // set when drawn: GrassFrame::time, so sounds can follow the gusts
     float windShine = 0.0f; // how much passing gusts brighten the grass
+    float windLoose = 0.0f; // how much the parts of a plant move by themselves
 };
 GrassField& GetGrassField();
 
@@ -139,6 +144,7 @@ void GrowGrass(GrassField& field, GrassCell& cell);
 
 struct GrassRange {
     uint32_t cell, copies; // the first ones of a cell
+    uint32_t farCopies;    // of those, how many the far shape shows (GrassPlant::farDensity)
     bool close, away;      // some of them are near enough for the plant itself, some are far away
 };
 

@@ -571,7 +571,8 @@ in vec3 aRoot;
 in vec3 aShape; // turn, size, rank
 in vec4 aTint;
 in vec4 aGround;
-in vec3 aNormal;
+in vec4 aNormal4; // the ground's normal; how much lighter or darker this plant was made
+vec3 aNormal;
 uniform mat4 uMatrix;
 uniform vec4 uDepthRow;
 uniform vec4 uEye;   // w: where the thinning starts
@@ -579,9 +580,12 @@ uniform vec4 uLight; // w: where the last plant ends
 uniform vec2 uFog;
 uniform vec4 uWind; // x, z: the way it blows; strength; gust size
 uniform float uShine;
+uniform vec2 uLoose; // how much the parts of a plant move by themselves; how tall it's modelled
 uniform sampler2D uSpots; // GrassWalker::spots
 uniform vec4 uWalker;     // x, z: the middle of them; how wide they are together; seconds
-uniform vec2 uSwap; // where the simpler shape for far away takes over (0: nowhere); 1 when drawing that one
+uniform vec3 uSwap; // where the simpler shape for far away takes over (0: nowhere); 1 when drawing that one; how
+                    // many plants are left there, 0..1
+uniform vec3 uFarMatch; // the far shape's colours times this look as bright as the plant's
 uniform vec3 uAmbient;
 uniform vec3 uSunDirection[2];
 uniform vec3 uSunColor[2];
@@ -597,9 +601,13 @@ out float vHeight;
 out vec3 vColor;
 out float vFog;
 )GLSL" GRASS_WIND R"GLSL(void main() {
+    aNormal = aNormal4.xyz;
     float dist = distance(aRoot, uEye.xyz);
     float keep = (uLight.w - dist) / (uLight.w - uEye.w);
     float size = clamp((keep - aShape.z) * 8.0, 0.0, 1.0) * aShape.y;
+    if (uSwap.y > 0.5 && aShape.z > uSwap.z) {
+        size = 0.0; // thinned out where the far shape takes over
+    }
     // Every plant changes at its own distance, so no line moves across the field.
     if (uSwap.x > 0.0 && (dist > uSwap.x * (0.85 + 0.3 * fract(aShape.z * 61.7))) != (uSwap.y > 0.5)) {
         size = 0.0;
@@ -615,24 +623,71 @@ out float vFog;
     vec2 side = vec2(-uWind.y, uWind.x);
     vec2 at = vec2(dot(aRoot.xz, uWind.xy), dot(aRoot.xz, side)) / uWind.w;
     float travel = uTime * 0.19;
-    float gust = gustAt(at, travel);
-    // Narrow, wavering fronts inside the gusts, a few steps apart: these bend the blades furthest.
-    float waver = (hills(at * 2.7 + vec2(9.0, uTime * 0.04)) - 0.5) * 0.3;
-    float front = hills(vec2((at.x - travel * 1.3 + waver) * 7.0 + 23.0, at.y * 1.9 + travel * 0.2));
-    front = smoothstep(0.5, 0.85, front) * (0.3 + 0.7 * min(gust, 1.0));
-    // Every plant flutters at its own pace, more when a gust passes.
+    // Every plant is its own: how stiff it is, and a moment late or early as a gust reaches it.
     float own = fract(sin(dot(aRoot.xz, vec2(12.9898, 78.233))) * 43758.5453);
-    float pace = 0.75 + 0.5 * fract(own * 57.31);
-    float flutter = (sin(uTime * 3.1 * pace + own * 6.2832) * 0.25 + sin(uTime * 5.3 * pace + own * 10.7) * 0.1) *
-                    (0.4 + gust);
-    // The wind veers a little from place to place and over time.
-    float veer = (hills(vec2(at.x - travel, at.y) * 0.8 + vec2(71.0, uTime * 0.05)) - 0.5) * 1.1;
+    float stiff = 0.65 + 0.7 * fract(own * 23.17);
+    // How loose the grass is, 0..1: stiff grass sways blade by blade; loose grass has no jitter of its own, it is
+    // combed flat by the wind in long strokes and rises again slowly.
+    float L = uLoose.x;
+    // How much each point of the plant moves, from its foot up. Loose grass bends from right at the root.
+    float sway = mix(aColor.a, sqrt(aColor.a), L);
+    // Painted wind: before anything is looked up, the field is bent by a slow swirl, so gusts and their fronts run in
+    // curved, branching strokes instead of straight bands, and the blades are combed along those curves.
+    vec2 swirl = vec2(hills(at * 0.55 + vec2(3.0, travel * 0.6)), hills(at * 0.55 + vec2(19.0, 7.0 - travel * 0.5))) - 0.5;
+    vec2 bent = at + swirl * 1.4;
+    float late = (fract(own * 7.31) - 0.5) * 0.09 * (1.0 - 0.7 * L);
+    // Loose grass goes down at once and comes up slowly: it still feels a gust that has just gone by.
+    float gust = max(gustAt(bent, travel - late), gustAt(bent, travel - late - 0.11) * 0.85 * L);
+    // Narrow, wavering fronts inside the gusts, a few steps apart: these bend the blades furthest.
+    float waver = (hills(bent * 2.7 + vec2(9.0, uTime * 0.04)) - 0.5) * 0.3;
+    vec2 frontAt = vec2((bent.x - travel * 1.3 + waver) * 7.0 + 23.0, bent.y * 1.9 + travel * 0.2);
+    float front = smoothstep(0.42, 0.92, hills(frontAt));
+    front = max(front, smoothstep(0.42, 0.92, hills(frontAt + vec2(1.0, 0.0))) * 0.85 * L); // the one just gone by
+    front *= 0.3 + 0.7 * min(gust, 1.0);
+    // Every plant flutters at its own pace, more when a gust passes; bigger plants sway slower. The flutter swells and
+    // dies down on its own, never in an even beat. Loose grass hardly has any.
+    float jitter = mix(1.0, 0.12, L);
+    float pace = (0.75 + 0.5 * fract(own * 57.31)) * inversesqrt(clamp(aShape.y, 0.4, 3.0));
+    float swell = hills(vec2(uTime * 0.35 * pace + own * 40.0, own * 13.0)) * 1.6;
+    float flutter = (sin(uTime * 3.1 * pace + own * 6.2832) * 0.22 + sin(uTime * 4.37 * pace + own * 10.7) * 0.1 +
+                     sin(uTime * 7.9 * pace + own * 3.3) * 0.05) * swell * (0.4 + gust) * jitter;
+    // The wind veers from place to place and over time, and follows the swirl's strokes.
+    float veer = (hills(vec2(at.x - travel, at.y) * 0.8 + vec2(71.0, uTime * 0.05)) - 0.5) * 1.1 + swirl.y * 1.6;
+    // Loose grass: swirls a few steps across drift along with the wind and comb neighbouring clumps different ways,
+    // most while a gust is on them, and every plant leans a little its own way.
+    vec2 eddy = aRoot.xz / 420.0 - uWind.xy * uTime * (0.2 * uWind.w / 420.0);
+    veer += ((hills(eddy + vec2(5.0, 11.0)) - 0.5) * 2.6 * (0.4 + gust) + (fract(own * 3.7) - 0.5) * 0.5) * L;
     vec2 blow = uWind.xy * cos(veer) + side * sin(veer);
     float tall = max(p.y - aRoot.y, 0.0);
-    float bend = strength * aColor.a * (0.2 + 0.65 * gust + 0.45 * front + flutter);
-    vec2 lean = (blow * bend + side * strength * aColor.a * flutter * 0.4) * tall * 0.45;
-    p.xz += lean;
-    p.y -= dot(lean, lean) / max(2.0 * tall, 1.0); // bends rather than stretches
+    float bend = strength * sway * (0.2 + 0.65 * gust + 0.45 * front * (1.0 + 0.6 * L) + flutter) * stiff;
+    vec2 lean = (blow * bend + side * strength * sway * flutter * 0.12) * tall * 0.45;
+    // Loose: the tips bend further downwind than the rest, so the blade curves instead of leaning as one stiff sheet;
+    // the loosest lies down under a front. Each blade bends in one smooth curve the way the wind blows, never in waves.
+    vec3 part = aPos / max(uLoose.y, 0.01);
+    float loose = L * (1.0 + 1.8 * L) * strength * (0.6 + 1.4 * gust + 0.6 * front * L) * stiff;
+    float trail = aHeight * 0.5;
+    float whip = (sin(uTime * 2.3 * pace + own * 6.2832 - trail) * 0.6 +
+                  sin(uTime * 4.1 * pace + own * 17.0 - trail * 1.7) * 0.4) * mix(1.0, 0.75, L); // flaps downwind
+    vec2 own2 = vec2(sin(uTime * 4.9 * pace + own * 31.0 + dot(part, vec3(1.5, -1.0, 1.1))),
+                     sin(uTime * 6.7 * pace + own * 13.0 + dot(part, vec3(-1.3, -1.2, 1.8)))) * jitter;
+    lean += (blow * (0.55 + whip * 0.55) * 0.6 + side * whip * 0.04 + own2 * 0.06) * loose * aHeight * sqrt(sway) *
+            tall * 0.9;
+    // Bends rather than stretches: every point swings round on a circle about the root, as far as the wind says along
+    // that circle, so the blade keeps its length however hard it blows and never dips into the ground.
+    // The simpler shape for far away is often one flat card: swaying hard would show it, so it only sways a little.
+    if (uSwap.y > 0.5) {
+        lean *= 0.3;
+    }
+    float pushed = length(lean);
+    if (pushed > 0.0001 && tall > 0.0001) {
+        // Eases towards lying down rather than stopping there, so blades never all end up with the same curve. A loose
+        // blade's foot only tips so far while its upper part goes on bending, so it curls over like a ribbon instead of
+        // leaning as one stiff piece.
+        float cap = mix(1.3, mix(0.35, 1.5, clamp(aColor.a, 0.0, 1.0)), L);
+        float angle = cap * (1.0 - exp(-(pushed / tall) / cap));
+        p.xz += lean / pushed * tall * sin(angle);
+        p.y -= tall * (1.0 - cos(angle));
+    }
     // Brushed by whoever walks through: StepWalker in Grass.cpp says how the grass swings there. Short grass hardly
     // notices.
     float whole = tall / max(aHeight, 0.02);
@@ -654,7 +709,7 @@ out float vFog;
     gl_Position = uMatrix * pos;
     // Where a front bends the blades over, they catch the light, most at the tips. The rest gets a little darker,
     // so the field as a whole stays as bright as it was.
-    float shine = uShine * (front - 0.12) * aColor.a * min(strength * 2.0, 1.0);
+    float shine = uSwap.y > 0.5 ? 0.0 : uShine * (front - 0.12) * aColor.a * min(strength * 2.0, 1.0);
     vUv = aUv;
     // The ground as the game shows it here, to fade the roots into.
     vec3 light = uAmbient;
@@ -667,7 +722,13 @@ out float vFog;
         vec3 up = dot(aNormal, aNormal) > 0.01 ? normalize(aNormal) : vec3(0.0, 1.0, 0.0);
         light = lit = mix(uCelDark, uCelLit, smoothstep(uCel.x - uCel.y, uCel.x + uCel.y, dot(up, uCelSun)));
     }
-    vColor = aColor.rgb * aTint.rgb * 3.984375 * (1.0 + 1.1 * shine) * lit;
+    vec3 tint = aTint.rgb * 3.984375;
+    if (uSwap.y > 0.5) {
+        // Far away each plant is one patch of colour, so it only keeps a third of how much lighter or darker it is.
+        float level = 1.0 + aNormal4.w;
+        tint *= uFarMatch * (1.0 + (level - 1.0) * 0.35) / max(level, 0.05);
+    }
+    vColor = aColor.rgb * tint * (1.0 + 1.1 * shine) * lit;
     vGround = aGround.rgb * (aGround.a > 0.5 ? light : vec3(1.0));
     float bright = dot(lit, vec3(0.299, 0.587, 0.114));
     vTold = uEven > 0.0 ? clamp(sqrt(bright / uEven * 0.5), 0.01, 1.0) * 254.0 / 255.0 : 1.0;
@@ -764,9 +825,12 @@ void main() {
     // The plants that are left out here (kGrassVs: fewer but wider), and how much of the ground they would hide.
     float keep = clamp((uLight.w - dist) / (uLight.w - uEye.w), 0.0, 1.0);
     float missing = 1.0 - min(keep * (1.0 + 0.8 * (1.0 - keep)), 1.0);
-    float thick = (uCover.x * sqrt(1.0 - down * down) + uCover.y * down) / max(down, 0.05);
+    float thick = (uCover.x * sqrt(1.0 - down * down) + uCover.y * down) / max(down, 0.2);
+    // As many plants as the paint grows, at the size it grows them (Grass.cpp: thinner paint, smaller plants), and
+    // thin paint stays thin however much grass full paint would be: patches look like patches, not like a whole field.
+    float grown = vWhere * (0.6 + 0.4 * vWhere) * (0.6 + 0.4 * vWhere);
     // Never all of it: the ground's own picture keeps it from looking flat.
-    float cover = 0.85 * (1.0 - exp(-thick * vWhere * missing));
+    float cover = 0.85 * (1.0 - exp(-thick * grown * missing)) * smoothstep(0.0, 0.6, vWhere);
     vec3 light = uLight.rgb;
     if (uCel.z > 0.5) {
         vec3 up = dot(vNormal, vNormal) > 0.01 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
@@ -781,7 +845,7 @@ void main() {
     float look = 1.06 + clumps * (0.25 + uCover.z) + grain * 0.75 + (vGust - 0.45) * 0.3 * min(uWind.z, 1.0);
     vec3 color = mix(min(uPlant * vTint * light * look, vec3(1.0)), uFogColor, vFog);
     // Light that got caught in the plants doesn't reach the ground.
-    float shade = 0.45 * (1.0 - exp(-(uCover.x + uCover.y) * vWhere)) * (1.0 - vFog) * (1.0 - missing);
+    float shade = 0.45 * (1.0 - exp(-(uCover.x + uCover.y) * grown)) * (1.0 - vFog) * (1.0 - missing);
     oColor = vec4(color * cover, 1.0 - (1.0 - cover) * (1.0 - shade));
 }
 )GLSL";
@@ -795,7 +859,7 @@ struct GrassGl {
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, shine, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, farMatch, shine, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -881,7 +945,7 @@ bool InitGrass() {
     glAttachShader(program, vs);
     glAttachShader(program, fs);
     const char* names[9] = { "aPos",   "aColor", "aUv",     "aHeight", "aRoot",
-                             "aShape", "aTint",  "aGround", "aNormal" };
+                             "aShape", "aTint",  "aGround", "aNormal4" };
     for (int i = 0; i < 9; i++) {
         glBindAttribLocation(program, i, names[i]);
     }
@@ -903,6 +967,7 @@ bool InitGrass() {
     sGrass.time = glGetUniformLocation(program, "uTime");
     sGrass.walker = glGetUniformLocation(program, "uWalker");
     sGrass.swap = glGetUniformLocation(program, "uSwap");
+    sGrass.farMatch = glGetUniformLocation(program, "uFarMatch");
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "uSpots"), 1);
     glGenTextures(1, &sGrass.spots);
@@ -915,6 +980,7 @@ bool InitGrass() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glActiveTexture(GL_TEXTURE0);
     sGrass.shine = glGetUniformLocation(program, "uShine");
+    sGrass.loose = glGetUniformLocation(program, "uLoose");
     sGrass.rootBlend = glGetUniformLocation(program, "uRootBlend");
     sGrass.ambient = glGetUniformLocation(program, "uAmbient");
     sGrass.sunDirection = glGetUniformLocation(program, "uSunDirection");
@@ -959,7 +1025,7 @@ void BindGrassCell(uint32_t index, const GrassCell& cell) {
     glVertexAttribPointer(5, 3, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(GrassCopy, turn));
     glVertexAttribPointer(6, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, tint));
     glVertexAttribPointer(7, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, ground));
-    glVertexAttribPointer(8, 3, GL_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, normal));
+    glVertexAttribPointer(8, 4, GL_BYTE, GL_TRUE, stride, (const void*)offsetof(GrassCopy, normal));
 }
 
 // Frees what belongs to another field, or to cells forgotten since.
@@ -1048,7 +1114,9 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     const auto draw = [&](const GrassShape& shape, float swap, bool away, uint32_t copies) {
         if (&shape != used) {
             used = &shape;
-            glUniform2f(sGrass.swap, swap, away ? 1.0f : 0.0f);
+            glUniform3f(sGrass.swap, swap, away ? 1.0f : 0.0f, shown->farDensity);
+            const float same[3] = { 1.0f, 1.0f, 1.0f };
+            glUniform3fv(sGrass.farMatch, 1, away ? shown->farMatch : same);
             if (shape.picture >= 0) {
                 const GrassPicture& picture = field.pictures[shape.picture];
                 glBindTexture(GL_TEXTURE_2D, sGrass.pictures[shape.picture]);
@@ -1065,6 +1133,7 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
         if (&plant != shown) {
             shown = &plant;
             glUniform1f(sGrass.rootBlend, plant.rootBlend);
+            glUniform2f(sGrass.loose, field.windLoose, plant.top);
             glUniform4f(sGrass.eye, frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd * plant.further);
             glUniform4f(sGrass.light, frame.light[0], frame.light[1], frame.light[2], frame.farEnd * plant.further);
         }
@@ -1074,7 +1143,7 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
             draw(plant.shape, swap, false, range.copies);
         }
         if (range.away) {
-            draw(plant.farShape, swap, true, range.copies);
+            draw(plant.farShape, swap, true, range.farCopies);
         }
     }
 }
