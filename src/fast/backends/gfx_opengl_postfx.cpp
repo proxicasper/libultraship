@@ -642,7 +642,13 @@ float gustAt(vec2 at, float travel) {
 }
 )GLSL"
 
-const char* kGrassVs = POSTFX_GLSL_VERSION R"GLSL(
+// The ground under the plants, shared by the plants' roots and the ground itself so the two always match.
+#define GRASS_UNDER R"GLSL(
+const float kUnderCover = 0.8;  // how much of the ground takes on the grass's colour
+const float kUnderShade = 0.08; // how much darker it is where the plants are thickest
+)GLSL"
+
+const char* kGrassVs = POSTFX_GLSL_VERSION GRASS_UNDER R"GLSL(
 in vec3 aPos;
 in vec4 aColor;
 in vec2 aUv;
@@ -661,11 +667,13 @@ uniform vec4 uLight; // w: where the last plant ends
 uniform vec2 uFog;
 uniform vec4 uWind; // x, z: the way it blows; strength; gust size
 uniform float uShine;
+uniform float uFullUpTo; // GrassField::fullUpTo
 uniform vec2 uLoose; // how much the parts of a plant move by themselves; how tall it's modelled
 uniform sampler2D uSpots; // GrassWalker::spots
 uniform vec4 uWalker;     // x, z: the middle of them; how wide they are together; seconds
 uniform vec3 uSwap; // where the simpler shape for far away takes over (0: nowhere); 1 when drawing that one; how
                     // many plants are left there, 0..1
+uniform vec3 uPlant;    // the plant's colour on average
 uniform vec3 uFarMatch; // the far shape's colours times this look as bright as the plant's
 uniform vec3 uAmbient;
 uniform vec3 uSunDirection[2];
@@ -685,7 +693,11 @@ out float vFog;
     aNormal = aNormal4.xyz;
     float dist = distance(aRoot, uEye.xyz);
     float keep = (uLight.w - dist) / (uLight.w - uEye.w);
-    float size = clamp((keep - aShape.z) * 8.0, 0.0, 1.0) * aShape.y;
+    // GrassShare: with very thick grass, fewer of the plants further away. The far shape costs little: it keeps them.
+    float share = uSwap.y > 0.5 ? 1.0 : uFullUpTo / max(dist, uFullUpTo);
+    share *= share;
+    keep *= share;
+    float size = clamp((keep - aShape.z) * 8.0 / share, 0.0, 1.0) * aShape.y;
     if (uSwap.y > 0.5 && aShape.z > uSwap.z) {
         size = 0.0; // thinned out where the far shape takes over
     }
@@ -806,13 +818,15 @@ out float vFog;
         light = lit = mix(uCelDark, uCelLit, smoothstep(uCel.x - uCel.y, uCel.x + uCel.y, dot(up, uCelSun)));
     }
     vec3 tint = aTint.rgb * 3.984375;
+    float level = 1.0 + aNormal4.w;
+    vec3 painted = tint / max(level, 0.05); // without what makes this plant lighter or darker than the rest
     if (uSwap.y > 0.5) {
         // Far away each plant is one patch of colour, so it only keeps a third of how much lighter or darker it is.
-        float level = 1.0 + aNormal4.w;
         tint *= uFarMatch * (1.0 + (level - 1.0) * 0.35) / max(level, 0.05);
     }
     vColor = aColor.rgb * tint * (1.0 + 1.1 * shine) * lit;
     vGround = aGround.rgb * (aGround.a > 0.5 ? light : vec3(1.0));
+    vGround = mix(vGround, min(uPlant * painted * lit, vec3(1.0)), kUnderCover);
     float bright = dot(lit, vec3(0.299, 0.587, 0.114));
     vTold = uEven > 0.0 ? clamp(sqrt(bright / uEven * 0.5), 0.01, 1.0) * 254.0 / 255.0 : 1.0;
     vHeight = aHeight;
@@ -882,7 +896,7 @@ void main() {
 }
 )GLSL";
 
-const char* kGrassGroundFs = POSTFX_GLSL_VERSION R"GLSL(
+const char* kGrassGroundFs = POSTFX_GLSL_VERSION GRASS_UNDER R"GLSL(
 in vec3 vPos;
 in vec3 vTint;
 in vec3 vNormal;
@@ -914,6 +928,8 @@ void main() {
     float grown = vWhere * (0.6 + 0.4 * vWhere) * (0.6 + 0.4 * vWhere);
     // Never all of it: the ground's own picture keeps it from looking flat.
     float cover = 0.85 * (1.0 - exp(-thick * grown * missing)) * smoothstep(0.0, 0.6, vWhere);
+    // Between the plants the ground is as green as they are, or it shows as dark holes.
+    cover = max(cover, kUnderCover * smoothstep(0.0, 0.6, vWhere));
     vec3 light = uLight.rgb;
     if (uCel.z > 0.5) {
         vec3 up = dot(vNormal, vNormal) > 0.01 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
@@ -925,10 +941,12 @@ void main() {
     float pixel = max(length(fwidth(vPos.xz)), 0.001);
     float grain = (hills(vPos.xz / 16.0) - 0.5) * clamp(1.5 - pixel / 16.0, 0.0, 1.0) +
                   (hills(vPos.xz / 5.0 + 7.0) - 0.5) * clamp(1.5 - pixel / 5.0, 0.0, 1.0);
-    float look = 1.06 + clumps * (0.25 + uCover.z) + grain * 0.75 + (vGust - 0.45) * 0.3 * min(uWind.z, 1.0);
+    // Calm where plants stand on it; where they are left out, it has to look like them.
+    float busy = mix(0.25, 1.0, missing);
+    float look = 1.0 + (0.06 + clumps * (0.25 + uCover.z) + grain * 0.75) * busy + (vGust - 0.45) * 0.3 * min(uWind.z, 1.0);
     vec3 color = mix(min(uPlant * vTint * light * look, vec3(1.0)), uFogColor, vFog);
     // Light that got caught in the plants doesn't reach the ground.
-    float shade = 0.45 * (1.0 - exp(-(uCover.x + uCover.y) * grown)) * (1.0 - vFog) * (1.0 - missing);
+    float shade = kUnderShade * (1.0 - exp(-(uCover.x + uCover.y) * grown)) * (1.0 - vFog) * (1.0 - missing);
     oColor = vec4(color * cover, 1.0 - (1.0 - cover) * (1.0 - shade));
 }
 )GLSL";
@@ -942,7 +960,7 @@ struct GrassGl {
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, farMatch, shine, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, farMatch, plantColor, fullUpTo, shine, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -1063,6 +1081,8 @@ bool InitGrass() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glActiveTexture(GL_TEXTURE0);
     sGrass.shine = glGetUniformLocation(program, "uShine");
+    sGrass.plantColor = glGetUniformLocation(program, "uPlant");
+    sGrass.fullUpTo = glGetUniformLocation(program, "uFullUpTo");
     sGrass.loose = glGetUniformLocation(program, "uLoose");
     sGrass.rootBlend = glGetUniformLocation(program, "uRootBlend");
     sGrass.ambient = glGetUniformLocation(program, "uAmbient");
@@ -1173,6 +1193,7 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUniform4fv(sGrass.wind, 1, frame.wind);
     glUniform1f(sGrass.time, frame.time);
     glUniform1f(sGrass.shine, field.windShine);
+    glUniform1f(sGrass.fullUpTo, frame.fullUpTo);
     const GrassWalker& walker = field.walker;
     const bool walked = !walker.spots.empty();
     glUniform4f(sGrass.walker, walker.at[0], walker.at[2], walked ? GrassWalker::kCells * GrassWalker::kCell : 0.0f,
@@ -1216,12 +1237,13 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
         if (&plant != shown) {
             shown = &plant;
             glUniform1f(sGrass.rootBlend, plant.rootBlend);
+            glUniform3fv(sGrass.plantColor, 1, plant.color);
             glUniform2f(sGrass.loose, field.windLoose, plant.top);
             glUniform4f(sGrass.eye, frame.eye[0], frame.eye[1], frame.eye[2], frame.nearEnd * plant.further);
             glUniform4f(sGrass.light, frame.light[0], frame.light[1], frame.light[2], frame.farEnd * plant.further);
         }
         BindGrassCell(range.cell, cell);
-        const float swap = plant.farShape.count > 0 ? plant.farFrom * frame.farScale : 0.0f;
+        const float swap = FarShapeFrom(plant, frame);
         if (range.close) {
             draw(plant.shape, swap, false, range.copies);
         }

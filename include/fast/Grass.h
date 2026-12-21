@@ -108,8 +108,10 @@ struct GrassField {
     std::vector<GrassCell> cells;
     uint32_t stamps = 0;
     float reach = 1.0f; // how much of the distances below is used; less when too much is in view
-    float swapReach = 1.0f; // how much of their own distance plants with a far shape keep the plant itself: this
-                            // goes down first when too much is in view, as the far shape costs little
+    // With too much in view, first the grass past this distance is thinned out (GrassShare), then the far shapes take
+    // over closer by (swapReach), and only then the grass ends closer by (reach).
+    float fullUpTo = 6000.0f; // in game units: every plant is drawn up to here
+    float swapReach = 1.0f;   // how much of GrassPlant::farFrom is used
     // Set by the game every frame.
     float light[3] = { 1.0f, 1.0f, 1.0f };
     // The same light in parts, for ground that isn't flat: the light from everywhere, then two from a direction.
@@ -153,6 +155,7 @@ struct GrassFrame {
     float eye[3];
     float nearEnd, farEnd; // times GrassPlant::further
     float farScale;        // what GrassPlant::farFrom is multiplied with
+    float fullUpTo;        // GrassField::fullUpTo
     float light[3];
     float fogColor[3];
     float fogMul, fogOffset; // fog = game depth / w * fogMul + fogOffset, 0..1
@@ -161,6 +164,16 @@ struct GrassFrame {
     float time; // the wind's clock: seconds, sped up or slowed by the wind speed
     std::vector<GrassRange> ranges; // nearest first
 };
+
+// How many of a plant's copies are drawn at a distance, 0..1, for GrassField::fullUpTo. They get smaller on the screen,
+// so fewer of them fill it as well. The grass shader (kGrassVs) does the same.
+inline float GrassShare(float distance, float fullUpTo) {
+    const float share = fullUpTo / (distance > fullUpTo ? distance : fullUpTo);
+    return share * share;
+}
+
+// Where a plant's far shape takes over in this frame; 0: it has none.
+float FarShapeFrom(const GrassPlant& plant, const GrassFrame& frame);
 
 // Moves the grass around the walker on by some seconds. For each drawn frame, as the game sets the feet less often.
 void StepWalker(GrassWalker& walker, float seconds);

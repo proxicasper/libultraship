@@ -9,12 +9,14 @@
 namespace Fast {
 namespace {
 
-constexpr float kCellSize = 500.0f;
+constexpr float kCellSize = 250.0f;
 constexpr uint32_t kMostPixels = 4096;      // along a side of a picture
 constexpr uint32_t kMostCorners = 100000;   // in one plant
 constexpr uint32_t kMostTriangles = 400000; // of painted ground
 constexpr float kMostDensity = 1000.0f;
-constexpr size_t kMostDrawn = 2500000; // vertices in a frame; beyond it the grass ends closer by
+constexpr size_t kMostDrawn = 6000000; // vertices in a frame; beyond it GrassField::fullUpTo and the rest go down
+constexpr float kFullAtLeast = 250.0f, kFullAtMost = 6000.0f; // GrassField::fullUpTo
+constexpr float kFarAtLeast = 1500.0f; // far shapes are flat: nearer than this it would show, above all from above
 constexpr size_t kMostGrown = 40000;   // plants in a frame, once the first view is filled
 constexpr float kFurther = 2.0f;       // how many times further plants with a simpler shape for far away grow
 constexpr float kForget = 1500.0f;     // how far past the last plant a cell is kept
@@ -295,6 +297,7 @@ void Empty(GrassField& field) {
     field.cells = {};
     field.reach = 1.0f;
     field.swapReach = 1.0f;
+    field.fullUpTo = kFullAtMost;
     field.walker = {};
     field.generation++;
 }
@@ -401,12 +404,20 @@ void GrowGrass(GrassField& field, GrassCell& cell) {
     cell.stamp = ++field.stamps;
 }
 
+float FarShapeFrom(const GrassPlant& plant, const GrassFrame& frame) {
+    if (plant.farShape.count == 0) {
+        return 0.0f;
+    }
+    return std::max(plant.farFrom * frame.farScale, std::min(plant.farFrom, kFarAtLeast));
+}
+
 void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     frame.ranges.clear();
     frame.nearEnd = field.nearEnd * field.reach * field.lensReach;
     frame.farEnd = field.farEnd * field.reach * field.lensReach;
     // With too much in view, the simpler shapes also start closer by, but not right in front of the camera.
     frame.farScale = field.swapReach * field.lensReach;
+    frame.fullUpTo = field.fullUpTo * field.lensReach;
     bool bare = true; // nothing grown yet: fill the whole view at once
     static std::vector<std::pair<float, uint32_t>> sSeen;
     sSeen.clear();
@@ -463,25 +474,24 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
         // The shader makes plants smaller by the same measure, so none disappear at once.
         const GrassPlant& plant = field.plants[cell.plant];
         const float keep = (frame.farEnd - distance / plant.further) / (frame.farEnd - frame.nearEnd);
-        const auto end = std::partition_point(cell.copies.begin(), cell.copies.end(),
-                                              [keep](const GrassCopy& copy) { return copy.rank < keep; });
-        const uint32_t copies = (uint32_t)(end - cell.copies.begin());
+        // They are sorted by rank.
+        const auto upTo = [&cell](float rank) {
+            return std::partition_point(cell.copies.begin(), cell.copies.end(),
+                                        [rank](const GrassCopy& copy) { return copy.rank < rank; });
+        };
+        const auto end = upTo(keep);
+        const uint32_t copies = (uint32_t)(upTo(keep * GrassShare(distance, frame.fullUpTo)) - cell.copies.begin());
         if (copies > 0) {
-            GrassRange range = { index, copies, copies, true, false };
+            GrassRange range = { index, copies, 0, true, false };
             if (plant.farShape.count > 0) {
                 anyFar = true;
-                // Sorted by rank, and the far shape leaves out those above its density.
-                range.farCopies = (uint32_t)(std::partition_point(cell.copies.begin(), end,
-                                                                  [&plant](const GrassCopy& copy) {
-                                                                      return copy.rank < plant.farDensity;
-                                                                  }) -
-                                             cell.copies.begin());
+                range.farCopies = (uint32_t)(std::min(end, upTo(plant.farDensity)) - cell.copies.begin());
                 float square = 0.0f; // to its furthest corner
                 for (int a = 0; a < 3; a++) {
                     const float away = std::max(frame.eye[a] - cell.low[a], cell.high[a] - frame.eye[a]);
                     square += away * away;
                 }
-                const float swap = plant.farFrom * frame.farScale;
+                const float swap = FarShapeFrom(plant, frame);
                 range.close = distance < swap * 1.15f; // the same 15% as in the shader
                 range.away = std::sqrt(square) > swap * 0.85f;
             }
@@ -491,9 +501,12 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
         }
     }
     // Little by little, so the edge of the grass never jumps.
-    // The far shape takes over closer by first; only then does the grass end closer by.
     if (drawn > kMostDrawn) {
-        if (anyFar && field.swapReach > 0.05f) {
+        if (field.fullUpTo > kFullAtLeast) {
+            // Faster the further over it is: a thick field would be slow for seconds.
+            const float less = std::clamp(std::sqrt((float)kMostDrawn / drawn), 0.85f, 0.99f);
+            field.fullUpTo = std::max(field.fullUpTo * less, kFullAtLeast);
+        } else if (anyFar && field.swapReach > 0.05f) {
             field.swapReach = std::max(field.swapReach * 0.98f, 0.05f);
         } else {
             field.reach = std::max(field.reach * 0.98f, 0.15f);
@@ -501,8 +514,10 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     } else if (drawn < kMostDrawn * 3 / 4) {
         if (field.reach < 1.0f) {
             field.reach = std::min(field.reach * 1.01f, 1.0f);
-        } else {
+        } else if (field.swapReach < 1.0f) {
             field.swapReach = std::min(field.swapReach * 1.01f, 1.0f);
+        } else {
+            field.fullUpTo = std::min(field.fullUpTo * 1.01f, kFullAtMost);
         }
     }
 }
