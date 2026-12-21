@@ -22,6 +22,8 @@ struct ShadingSettings {
     // How far real shadows replace the ones painted on the ground of some scenes, 0..1.
     float unpaintShadows = 0.0f;
     float evenLight = 1.0f; // without cel shading: how squarely the main light falls on level ground, 0..1
+    // Artist views, for the world only: 0 as usual, 1 wireframe, 2 normals, 3 lighting only.
+    int view = 0;
 };
 
 ShadingSettings& GetShadingSettings();

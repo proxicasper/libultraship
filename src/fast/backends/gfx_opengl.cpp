@@ -69,6 +69,15 @@ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
 
 void GfxRenderingAPIOGL::SetPerDrawUniforms() {
     glUniform1f(mCurrentShaderProgram->prim_depth_location, mCurrentPrimDepth);
+    if (mCurrentShaderProgram->viewLocation >= 0) {
+        float width = 1.0f, height = 1.0f, flip = 1.0f;
+        if (mFrameBuffers.size() > mCurrentFrameBuffer) {
+            width = (float)mFrameBuffers[mCurrentFrameBuffer].width;
+            height = (float)mFrameBuffers[mCurrentFrameBuffer].height;
+            flip = mFrameBuffers[mCurrentFrameBuffer].invertY ? -1.0f : 1.0f;
+        }
+        glUniform4f(mCurrentShaderProgram->viewLocation, (float)mArtistView, width, height, flip);
+    }
 
     if (mCurrentShaderProgram->usedTextures[0] || mCurrentShaderProgram->usedTextures[1]) {
         GLint filtering[2] = { textures[mCurrentTextureIds[0]].filtering, textures[mCurrentTextureIds[1]].filtering };
@@ -529,6 +538,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
     prg->prim_depth_location = glGetUniformLocation(shader_program, "prim_depth");
     prg->shadingLocation = glGetUniformLocation(shader_program, "uShading");
+    prg->viewLocation = glGetUniformLocation(shader_program, "uView");
     prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");
     prg->texture_height_location = glGetUniformLocation(shader_program, "texture_height");
     prg->texture_filtering_location = glGetUniformLocation(shader_program, "texture_filtering");
@@ -744,7 +754,13 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
 
     // printf("flushing %d tris\n", buf_vbo_num_tris);
     glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
+    if (mArtistView == 1) {
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    }
     glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+    if (mArtistView == 1) {
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    }
 }
 
 void GfxRenderingAPIOGL::Init() {

@@ -162,6 +162,7 @@
     @if(o_blend[1]) uniform sampler2D uTexBlend1;
 
     uniform int frame_count;
+    uniform vec4 uView; // artist view (fast/Shading.h), the picture's width and height, 1 or -1 when it is upside down
     uniform float noise_scale;
 
     @if(o_prim_depth)
@@ -381,6 +382,7 @@ float3 addEmission(float3 color, float3 emission) {
 
                     texVal@{i} = mix(texVal@{i}, blendVal@{i}, maskVal@{i}.a);
                 @end
+                if (uView.x > 2.5) texVal@{i}.rgb = vec3(0.72); // lighting only: every texture a plain grey
             @end
         @end
 
@@ -504,6 +506,25 @@ float3 addEmission(float3 color, float3 emission) {
                 texel = mix(texel, vFog.rgb, vFog.a);
             @end
         @end
+
+        // Wireframe and normals: lines fade with distance; normals from the slope of the surface on screen,
+        // coloured as in a normal map (facing you blue, up green, right red).
+        if (uView.x > 0.5 && uView.x < 2.5) {
+            float away = 1.0 / gl_FragCoord.w;
+            vec3 viewColour = mix(vec3(0.85, 0.92, 1.0), vec3(0.32, 0.38, 0.62), smoothstep(300.0, 6000.0, away));
+            if (uView.x > 1.5) {
+                vec3 p = vec3((gl_FragCoord.xy - 0.5 * uView.yz) * (1.155 / uView.z) * away, away);
+                p.y *= uView.w;
+                vec3 n = normalize(cross(dFdx(p), dFdy(p)));
+                if (dot(n, p) > 0.0) n = -n;
+                viewColour = vec3(n.x, n.y, -n.z) * 0.5 + 0.5;
+            }
+            @if(o_alpha)
+                texel = vec4(viewColour, 1.0);
+            @else
+                texel = viewColour;
+            @end
+        }
 
         @if(o_texture_edge && o_alpha)
             if (texel.a > 0.19) texel.a = 1.0; else discard;

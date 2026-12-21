@@ -37,6 +37,7 @@ struct ShaderProgram {
     GLint frameCountLocation;
     GLint noiseScaleLocation;
     GLint shadingLocation;
+    GLint viewLocation;
     GLint prim_depth_location;
     GLint texture_width_location;
     GLint texture_height_location;
@@ -103,6 +104,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void* GetFramebufferTextureId(int fbId) override;
 #ifndef USE_OPENGLES
     bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) override;
+    bool FilmPicture(void* texture, uint32_t width, uint32_t height, int64_t number,
+                     const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) override;
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;

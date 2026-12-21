@@ -1,5 +1,6 @@
 #if defined(ENABLE_OPENGL) || defined(__APPLE__)
 
+#include "fast/Picture.h"
 #include <algorithm>
 #include <stdio.h>
 
@@ -753,6 +754,22 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
         SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
         SDL_RenderSetVSync(mRenderer, mVsyncEnabled ? 1 : 0);
     }
+
+    // Films and photo mode are drawn at 60 pictures a second. On a 120 or 180 Hz screen each then stays for exactly 2 or 3 refreshes:
+    // the timer alone would drift against the screen and now and then miss by one. Where that isn't supported, it's
+    // still the timer.
+    static int sInterval = 1;
+    int interval = 1;
+    if (mVsyncEnabled && ScreenSetsPace() && mTargetFps > 0) {
+        uint32_t refresh = 0;
+        GetActiveWindowRefreshRate(&refresh);
+        const int fps = (int)mTargetFps, times = ((int)refresh + fps / 2) / fps;
+        interval = times > 1 && std::abs((int)refresh - times * fps) <= times ? times : 1;
+    }
+    if (mVsyncEnabled && interval != sInterval && SDL_GL_SetSwapInterval(interval) != 0) {
+        SDL_GL_SetSwapInterval(1);
+    }
+    sInterval = interval;
 
     SyncFramerateWithTime();
     SDL_GL_SwapWindow(mWnd);

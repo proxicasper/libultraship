@@ -2810,6 +2810,8 @@ typedef union Gfx {
 #define G_SUNSHADOWS_WATER_FIND_SOLID 7 // the same for water drawn as something solid
 #define G_SUNSHADOWS_WATER 6           // lays the Artist Hub's water over what was found
 #define G_SUNSHADOWS_MIST 8            // draws the Artist Hub's mist (fast/Water.h)
+#define G_SUNSHADOWS_VIEW_ON 9         // the world drawn next shows in the chosen artist view (fast/Shading.h)
+#define G_SUNSHADOWS_VIEW_OFF 10       // and from here on as usual again, for the HUD and menus
 #define gDPSunShadows(pkt, what)                                                        \
     {                                                                                   \
         Gfx* _g = (Gfx*)(pkt);                                                          \

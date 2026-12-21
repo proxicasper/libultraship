@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <stdint.h>
 
 #include <unordered_map>
@@ -53,6 +54,10 @@ class GfxRenderingAPI {
     virtual void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) = 0;
     virtual void SetDepthTestAndMask(bool depth_test, bool z_upd) = 0;
     virtual void SetZmodeDecal(bool decal) = 0;
+    // Artist views (fast/Shading.h): backends that don't have them draw as usual.
+    virtual void SetArtistView(int view) {
+        mArtistView = view;
+    }
     virtual void SetViewport(int x, int y, int width, int height) = 0;
     virtual void SetScissor(int x, int y, int width, int height) = 0;
     virtual void SetUseAlpha(bool useAlpha) = 0;
@@ -84,6 +89,12 @@ class GfxRenderingAPI {
     // instead. Backends without effects return the framebuffer's own texture.
     // Reads a finished picture (what PostProcess returned) as RGBA, top row first. False when that isn't possible.
     virtual bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) {
+        return false;
+    }
+    // The same without waiting: hands over the pictures asked for earlier as they arrive, with the number they were
+    // asked for with, then asks for this one. Without a texture it waits for all that are still on their way.
+    virtual bool FilmPicture(void* texture, uint32_t width, uint32_t height, int64_t number,
+                             const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) {
         return false;
     }
     virtual void* PostProcess(int fbId, const PostFxSettings& settings) {
@@ -138,6 +149,7 @@ class GfxRenderingAPI {
     int8_t mLastDepthTest = -1;
     int8_t mLastDepthMask = -1;
     int8_t mLastZmodeDecal = -1;
+    int mArtistView = 0;
     bool mSrgbMode = false;
     float mCurrentPrimDepth = 0.0f;
     bool mPrimDepthDirty = true;

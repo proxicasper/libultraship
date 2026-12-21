@@ -381,6 +381,87 @@ bool GfxRenderingAPIOGL::ReadPicture(void* texture, uint32_t width, uint32_t hei
     return fits;
 }
 
+bool GfxRenderingAPIOGL::FilmPicture(void* texture, uint32_t width, uint32_t height, int64_t number,
+                                     const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) {
+    // Copied by the graphics card into buffers of its own, and read from those once the next ones are under way.
+    struct Copy {
+        GLuint buffer = 0;
+        GLsync done = nullptr;
+        int64_t number = 0;
+    };
+    static Copy sCopies[4];
+    static size_t sOldest = 0, sCount = 0;
+    static size_t sSize = 0;
+    constexpr size_t kCopies = std::size(sCopies);
+
+    GLint packing = 0;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packing);
+    auto collect = [&](bool wait) {
+        Copy& copy = sCopies[sOldest];
+        const GLenum state = glClientWaitSync(copy.done, GL_SYNC_FLUSH_COMMANDS_BIT, wait ? 1000000000 : 0);
+        if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED && !wait) {
+            return false;
+        }
+        glDeleteSync(copy.done);
+        copy.done = nullptr;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, copy.buffer);
+        if (const void* data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)sSize, GL_MAP_READ_BIT)) {
+            arrived(static_cast<const uint8_t*>(data), copy.number);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        }
+        sOldest = (sOldest + 1) % kCopies;
+        sCount--;
+        return true;
+    };
+
+    if (texture == nullptr) {
+        while (sCount > 0) {
+            collect(true);
+        }
+        for (Copy& copy : sCopies) {
+            glDeleteBuffers(1, &copy.buffer);
+            copy = {};
+        }
+        sSize = sOldest = 0;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packing);
+        return true;
+    }
+
+    while (sCount > 0 && collect(sCount == kCopies)) {}
+    if (number < 0) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packing);
+        return true;
+    }
+    GLint bound = 0, alignment = 4, w = 0, h = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)(uintptr_t)texture);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    const size_t size = (size_t)width * height * 4;
+    // Another size only after the last film's pictures were all handed over.
+    const bool fits = w == (GLint)width && h == (GLint)height && (sSize == 0 || sSize == size);
+    if (fits) {
+        sSize = size;
+        Copy& copy = sCopies[(sOldest + sCount) % kCopies];
+        if (copy.buffer == 0) {
+            glGenBuffers(1, &copy.buffer);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, copy.buffer);
+            glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)size, nullptr, GL_STREAM_READ);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, copy.buffer);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+        copy.done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        copy.number = number;
+        sCount++;
+    }
+    glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packing);
+    return fits;
+}
+
 void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     const FramebufferOGL& fb = mFrameBuffers[fbId];
     const int w = (int)fb.width, h = (int)fb.height;
@@ -628,7 +709,9 @@ out float vFog;
     float stiff = 0.65 + 0.7 * fract(own * 23.17);
     // How loose the grass is, 0..1: stiff grass sways blade by blade; loose grass has no jitter of its own, it is
     // combed flat by the wind in long strokes and rises again slowly.
-    float L = uLoose.x;
+    // Past 1, the loosest: everything as at 1, only pushed further still, the foot giving way more.
+    float more = max(uLoose.x - 1.0, 0.0);
+    float L = min(uLoose.x, 1.0);
     // How much each point of the plant moves, from its foot up. Loose grass bends from right at the root.
     float sway = mix(aColor.a, sqrt(aColor.a), L);
     // Painted wind: before anything is looked up, the field is bent by a slow swirl, so gusts and their fronts run in
@@ -664,7 +747,7 @@ out float vFog;
     // Loose: the tips bend further downwind than the rest, so the blade curves instead of leaning as one stiff sheet;
     // the loosest lies down under a front. Each blade bends in one smooth curve the way the wind blows, never in waves.
     vec3 part = aPos / max(uLoose.y, 0.01);
-    float loose = L * (1.0 + 1.8 * L) * strength * (0.6 + 1.4 * gust + 0.6 * front * L) * stiff;
+    float loose = L * (1.0 + 1.8 * L + 3.0 * more) * strength * (0.6 + 1.4 * gust + 0.6 * front * L) * stiff;
     float trail = aHeight * 0.5;
     float whip = (sin(uTime * 2.3 * pace + own * 6.2832 - trail) * 0.6 +
                   sin(uTime * 4.1 * pace + own * 17.0 - trail * 1.7) * 0.4) * mix(1.0, 0.75, L); // flaps downwind
@@ -683,7 +766,7 @@ out float vFog;
         // Eases towards lying down rather than stopping there, so blades never all end up with the same curve. A loose
         // blade's foot only tips so far while its upper part goes on bending, so it curls over like a ribbon instead of
         // leaning as one stiff piece.
-        float cap = mix(1.3, mix(0.35, 1.5, clamp(aColor.a, 0.0, 1.0)), L);
+        float cap = mix(1.3, mix(0.35 + 0.3 * more, 1.5, clamp(aColor.a, 0.0, 1.0)), L);
         float angle = cap * (1.0 - exp(-(pushed / tall) / cap));
         p.xz += lean / pushed * tall * sin(angle);
         p.y -= tall * (1.0 - cos(angle));

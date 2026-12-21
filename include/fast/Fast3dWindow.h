@@ -88,6 +88,9 @@ class Fast3dWindow : public Ship::Window {
     /** @brief Returns the graphics debugger for this Fast3D window. */
     std::shared_ptr<GfxDebugger> GetGfxDebugger() const;
 
+    // While true, keys and mouse buttons don't press the game's buttons; controllers still do, and menus get everything.
+    static void KeepKeysFromGame(bool keep);
+
   protected:
     static bool KeyDown(int32_t scancode);
     static bool KeyUp(int32_t scancode);

@@ -280,6 +280,11 @@ void Fast3dGui::DrawFloatingWindows() {
         return;
     }
 
+#ifdef SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS
+    // SDL minimizes a full screen game that loses the focus, which also happens when one of its own windows gets it.
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, ImGui::GetPlatformIO().Viewports.Size > 1 ? "0" : "auto");
+#endif
+
     // OpenGL requires extra platform handling for the GL context
     if (mImpl.Backend == WindowBackend::FAST3D_SDL_OPENGL && mImpl.Opengl.Context != nullptr) {
         // Backup window and context before calling RenderPlatformWindowsDefault
@@ -357,6 +362,10 @@ void Fast3dGui::CalculateGameViewport() {
             break;
         }
     }
+    if (const FilmRequest& film = GetFilmRequest(); film.width != 0) {
+        interpreter->mCurDimensions.width = film.width;
+        interpreter->mCurDimensions.height = film.height;
+    }
     if (const PictureRequest& picture = GetPictureRequest(); picture.width != 0) {
         interpreter->mCurDimensions.width = picture.width;
         interpreter->mCurDimensions.height = picture.height;
@@ -419,6 +428,15 @@ void Fast3dGui::DrawGame() {
             size = ImVec2(float(interpreter->mCurDimensions.width) * factor,
                           float(interpreter->mCurDimensions.height) * factor);
         }
+    }
+    if (GetFilmRequest().width != 0) {
+        // The film's shape, whatever the window's.
+        pos = ImVec2(0, 0);
+        size = ImGui::GetContentRegionAvail();
+        const float shape = (float)interpreter->mCurDimensions.width / (float)interpreter->mCurDimensions.height;
+        const ImVec2 shown(std::min(size.x, floorf(size.y * shape + 0.5f)), std::min(size.y, floorf(size.x / shape + 0.5f)));
+        pos = ImVec2(floorf((size.x - shown.x) / 2.0f), floorf((size.y - shown.y) / 2.0f));
+        size = shown;
     }
     uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
     if (fb) {

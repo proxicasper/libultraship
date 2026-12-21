@@ -385,7 +385,17 @@ bool Fast3dWindow::KeyUp(int32_t scancode) {
         Ship::KbEventType::LUS_KB_EVENT_KEY_UP, static_cast<Ship::KbScancode>(scancode));
 }
 
+static bool sKeysKept = false;
+
+void Fast3dWindow::KeepKeysFromGame(bool keep) {
+    sKeysKept = keep;
+}
+
 bool Fast3dWindow::KeyDown(int32_t scancode) {
+    if (sKeysKept) {
+        Ship::Context::GetRawInstance()->GetWindow()->SetLastScancode(scancode);
+        return false;
+    }
     bool isProcessed = Ship::Context::GetRawInstance()->GetControlDeck()->ProcessKeyboardEvent(
         Ship::KbEventType::LUS_KB_EVENT_KEY_DOWN, static_cast<Ship::KbScancode>(scancode));
     Ship::Context::GetRawInstance()->GetWindow()->SetLastScancode(scancode);
@@ -404,6 +414,9 @@ bool Fast3dWindow::MouseButtonUp(int button) {
 }
 
 bool Fast3dWindow::MouseButtonDown(int button) {
+    if (sKeysKept) {
+        return false;
+    }
     bool isProcessed = Ship::Context::GetRawInstance()->GetControlDeck()->ProcessMouseButtonEvent(
         true, static_cast<Ship::MouseBtn>(button));
     return isProcessed;

@@ -419,6 +419,7 @@ class Interpreter {
     GfxRenderingAPI* GetCurrentRenderingAPI();
     void StartFrame();
     void RunGuiOnly();
+    void Film(); // FilmRequest in Picture.h
     void Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements);
     void EndFrame();
     void HandleWindowEvents();
@@ -492,6 +493,7 @@ class Interpreter {
     std::map<std::array<int, 3>, Flow> mFlows;
     std::vector<WaterFrame::Corner> mSurfaces; // the game's own water in this picture
     bool mFindWater = false;
+    bool mViewCleared = false; // the wireframe view has blacked out the sky this picture
     int mWaterLayers = 0; // how often water was laid over this picture
     GrassFrame mGrassFrame;
     bool mGrassGround = false; // mGrassFrame is this picture's, and its ground isn't drawn yet

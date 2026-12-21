@@ -5451,6 +5451,14 @@ bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
         gfx->mFallsSeen.clear();
     } else if (what == G_SUNSHADOWS_MIST) {
         gfx->DrawMist();
+    } else if (what == G_SUNSHADOWS_VIEW_ON || what == G_SUNSHADOWS_VIEW_OFF) {
+        gfx->Flush();
+        gfx->mRapi->SetArtistView(what == G_SUNSHADOWS_VIEW_ON ? GetShadingSettings().view : 0);
+        // Wireframe lines show best on black, so the sky goes once, before the first of the world.
+        if (what == G_SUNSHADOWS_VIEW_ON && GetShadingSettings().view == 1 && !gfx->mViewCleared) {
+            gfx->mRapi->ClearFramebuffer(true, false);
+            gfx->mViewCleared = true;
+        }
     } else if (what == G_SUNSHADOWS_GRASS) {
         gfx->DrawGrass();
     } else {
@@ -6341,6 +6349,11 @@ PictureRequest& GetPictureRequest() {
     return sRequest;
 }
 
+FilmRequest& GetFilmRequest() {
+    static FilmRequest sRequest;
+    return sRequest;
+}
+
 namespace {
 // Effects run only while the game keeps drawing world frames.
 bool PostFxWanted() {
@@ -6418,7 +6431,8 @@ void Interpreter::StartFrame() {
         if (!fx.menuBlur) {
             fx.menuBackdrop = 0;
         }
-        mPostFx = fx.runEffects || fx.menuBlur || GetPictureRequest().width != 0;
+        mPostFx = fx.runEffects || fx.menuBlur || GetPictureRequest().width != 0 ||
+                  GetFilmRequest().width != 0;
         // Paused, the last frame stays on screen, and its shadow map with it.
         fx.shadow.ready = fx.shadow.ready && fx.freezeDepth;
     }
@@ -6488,8 +6502,32 @@ void Interpreter::RunGuiOnly() {
     }
 }
 
+void Interpreter::Film() {
+    FilmRequest& film = GetFilmRequest();
+    if (film.width == 0 || !film.next || !film.picture) {
+        return;
+    }
+    if (film.ending) {
+        mRapi->FilmPicture(nullptr, film.width, film.height, -1, film.picture);
+        const auto ended = std::move(film.ended);
+        film = {};
+        if (ended) {
+            ended();
+        }
+        return;
+    }
+    if (mCurDimensions.width != film.width || mCurDimensions.height != film.height) {
+        return;
+    }
+    if (!mRapi->FilmPicture((void*)mGfxFrameBuffer, film.width, film.height, film.next(), film.picture)) {
+        film.picture(nullptr, 0);
+    }
+}
+
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
     SpReset();
+    mRapi->SetArtistView(0);
+    mViewCleared = false;
 
     mGetPixelDepthPending.clear();
     mGetPixelDepthCached.clear();
@@ -6534,6 +6572,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     }
 
     Flush();
+    mRapi->SetArtistView(0);
     mGfxFrameBuffer = 0;
     currentDir = std::stack<std::string>();
 
@@ -6557,6 +6596,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             FrameTimer timer(GetFrameStats().effectsMs);
             mGfxFrameBuffer = (uintptr_t)mRapi->PostProcess(shownFb, GetPostFxSettings());
         }
+        Film();
         if (PictureRequest& picture = GetPictureRequest(); picture.width != 0 && picture.ready) {
             std::vector<uint8_t> rgba;
             if (!mRapi->ReadPicture((void*)mGfxFrameBuffer, mCurDimensions.width, mCurDimensions.height, rgba)) {
