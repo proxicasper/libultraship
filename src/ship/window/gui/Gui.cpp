@@ -1,5 +1,6 @@
 #define NOMINMAX
 
+#include "ship/window/gui/WindowSnap.h"
 #include "ship/window/gui/Gui.h"
 
 #include <cstring>
@@ -289,6 +290,7 @@ void Gui::StartFrame() {
     ImGuiBackendNewFrame();
     ImGuiWMNewFrame();
     ImGui::NewFrame();
+    WindowSnap::Update(Context::GetRawInstance()->GetWindow()->IsFullscreen());
 }
 
 void Gui::EndFrame() {

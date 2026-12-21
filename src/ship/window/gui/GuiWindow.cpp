@@ -3,6 +3,8 @@
 #include "ship/config/ConsoleVariable.h"
 #include "ship/window/Window.h"
 #include "ship/window/gui/Gui.h"
+#include "ship/window/gui/WindowSnap.h"
+#include <imgui_internal.h>
 
 namespace Ship {
 GuiWindow::GuiWindow(const std::string& consoleVariable, bool isVisible, const std::string& name, ImVec2 originalSize,
@@ -69,9 +71,14 @@ void GuiWindow::Draw() {
     if (mOriginalSize != ImVec2{ -1, -1 }) {
         ImGui::SetNextWindowSize(mOriginalSize, ImGuiCond_FirstUseEver);
     }
-    if (!ImGui::Begin(mName.c_str(), &mIsVisible, mWindowFlags)) {
+    WindowSnap::KeepInGame(mName.c_str());
+    // Sideways too, for what has no room in a narrow window.
+    if (!ImGui::Begin(mName.c_str(), &mIsVisible, mWindowFlags | ImGuiWindowFlags_HorizontalScrollbar)) {
         ImGui::End();
     } else {
+        // Text and full-width widgets follow the window as it is now, not the widest thing that was ever in it.
+        ImGuiWindow* window = ImGui::GetCurrentWindow();
+        window->WorkRect.Max.x = ImMin(window->WorkRect.Max.x, window->ContentRegionRect.Max.x);
         DrawElement();
         ImGui::End();
     }
