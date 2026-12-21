@@ -56,6 +56,8 @@ class O2rArchive final : virtual public Archive {
      */
     bool WriteFile(const std::string& filename, const std::vector<uint8_t>& data);
 
+    std::unordered_map<std::string, uint64_t> Checksums() override;
+
     /**
      * @brief Loads a file from the archive by its virtual path.
      * @param filePath Virtual path of the file within the ZIP.

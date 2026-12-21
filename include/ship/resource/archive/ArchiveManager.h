@@ -136,6 +136,17 @@ class ArchiveManager {
     bool HasFile(uint64_t hash);
 
     /**
+     * @brief Reads some files from a newer copy of a mounted archive from now on, with the old one's priority.
+     *
+     * Files the newer copy no longer has go back to the next archive that has them. Cached resources stay as they are.
+     *
+     * @param newer Loaded newer copy; it isn't added to the mounted archives.
+     * @param old   The mounted archive.
+     * @param files Virtual paths of the files.
+     */
+    void TakeFiles(std::shared_ptr<Archive> newer, std::shared_ptr<Archive> old, const std::vector<std::string>& files);
+
+    /**
      * @brief Returns the highest-priority archive that contains the given file.
      * @param filePath Virtual path of the file.
      * @return Shared pointer to the owning Archive, or nullptr if not found.

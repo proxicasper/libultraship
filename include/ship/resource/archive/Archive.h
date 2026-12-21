@@ -184,6 +184,14 @@ class Archive : public std::enable_shared_from_this<Archive> {
      */
     virtual bool WriteFile(const std::string& filename, const std::vector<uint8_t>& data) = 0;
 
+    /**
+     * @brief A checksum of every file in the archive as it was when opened, to tell which ones a newer copy changed.
+     * @return Checksums by path; empty for kinds of archives that don't keep any.
+     */
+    virtual std::unordered_map<std::string, uint64_t> Checksums() {
+        return {};
+    }
+
   protected:
     /** @brief Sets the loaded state flag. Called by Load() / Unload(). */
     void SetLoaded(bool isLoaded);

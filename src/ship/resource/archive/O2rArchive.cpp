@@ -117,6 +117,23 @@ bool O2rArchive::Open() {
     return true;
 }
 
+std::unordered_map<std::string, uint64_t> O2rArchive::Checksums() {
+    std::unordered_map<std::string, uint64_t> sums;
+    if (mZipArchive == nullptr) {
+        return sums;
+    }
+    const zip_int64_t count = zip_get_num_entries(mZipArchive, 0);
+    for (zip_int64_t i = 0; i < count; i++) {
+        struct zip_stat stat;
+        zip_stat_init(&stat);
+        if (zip_stat_index(mZipArchive, i, 0, &stat) == 0 && (stat.valid & ZIP_STAT_NAME) != 0 &&
+            stat.name[0] != 0 && stat.name[strlen(stat.name) - 1] != '/') {
+            sums[stat.name] = (uint64_t)stat.crc << 32 | (stat.size & 0xFFFFFFFF);
+        }
+    }
+    return sums;
+}
+
 bool O2rArchive::Close() {
     bool success = true;
 

@@ -68,6 +68,35 @@ std::shared_ptr<Archive> ArchiveManager::GetArchiveFromFile(const std::string& f
     return mFileToArchive[CRC64(filePath.c_str())];
 }
 
+void ArchiveManager::TakeFiles(std::shared_ptr<Archive> newer, std::shared_ptr<Archive> old,
+                               const std::vector<std::string>& files) {
+    newer->SetPriority(old->GetPriority());
+    for (const std::string& file : files) {
+        const uint64_t hash = CRC64(file.c_str());
+        const auto now = mFileToArchive.find(hash);
+        if (now != mFileToArchive.end() && now->second != nullptr && now->second->GetPriority() > old->GetPriority()) {
+            continue; // another archive's file is used instead of this one
+        }
+        if (newer->HasFile(hash)) {
+            mHashes[hash] = file;
+            mFileToArchive[hash] = newer;
+            continue;
+        }
+        std::shared_ptr<Archive> next;
+        for (const auto& archive : mArchives) {
+            if (archive != old && archive->HasFile(hash)) {
+                next = archive;
+            }
+        }
+        if (next != nullptr) {
+            mFileToArchive[hash] = next;
+        } else {
+            // The name stays: pointers to it may be around.
+            mFileToArchive.erase(hash);
+        }
+    }
+}
+
 int32_t ArchiveManager::GetFilePriority(const std::string& filePath) {
     auto it = mFileToArchive.find(CRC64(filePath.c_str()));
     if (it == mFileToArchive.end() || it->second == nullptr) {
