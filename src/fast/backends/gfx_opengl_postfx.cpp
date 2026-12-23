@@ -680,6 +680,7 @@ uniform sampler2D uSpots; // GrassWalker::spots
 uniform vec4 uWalker;     // x, z: the middle of them; how wide they are together; seconds
 uniform vec3 uSwap; // where the simpler shape for far away takes over (0: nowhere); 1 when drawing that one; how
                     // many plants are left there, 0..1
+uniform vec3 uSwapBand; // GrassSwap: where this shape starts to grow or shrink, where it's done, how much they differ
 uniform vec3 uPlant;    // the plant's colour on average
 uniform vec3 uFarMatch; // the far shape's colours times this look as bright as the plant's
 uniform vec3 uAmbient;
@@ -708,9 +709,9 @@ out float vFog;
     if (uSwap.y > 0.5 && aShape.z > uSwap.z) {
         size = 0.0; // thinned out where the far shape takes over
     }
-    // Every plant changes at its own distance, so no line moves across the field.
-    if (uSwap.x > 0.0 && (dist > uSwap.x * (0.85 + 0.3 * fract(aShape.z * 61.7))) != (uSwap.y > 0.5)) {
-        size = 0.0;
+    if (uSwap.x > 0.0) {
+        float swapped = smoothstep(uSwapBand.x, uSwapBand.y, dist / uSwap.x - uSwapBand.z * fract(aShape.z * 61.7));
+        size *= uSwap.y > 0.5 ? swapped : 1.0 - swapped;
     }
     // Where fewer plants are left, they are wider, so the field looks as full.
     float wide = size * (1.0 + 0.8 * clamp(1.0 - keep, 0.0, 1.0));
@@ -969,14 +970,14 @@ void main() {
 
 struct GrassGl {
     bool tried = false;
-    GLuint program = 0, vao = 0, vbo = 0, spots = 0;
+    GLuint program = 0, vao = 0, vbo = 0, corners = 0, spots = 0;
     uint32_t generation = 0;
     struct Cell {
         uint32_t stamp;
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, farMatch, plantColor, fullUpTo, shine, contrast, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, swapBand, farMatch, plantColor, fullUpTo, shine, contrast, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -1051,7 +1052,7 @@ void UploadGrassGround(const GrassField& field) {
 
 bool InitGrass() {
     sGrass.tried = true;
-    if (glVertexAttribDivisor == nullptr || glDrawArraysInstanced == nullptr) {
+    if (glVertexAttribDivisor == nullptr || glDrawElementsInstanced == nullptr) {
         return false; // needs OpenGL 3.3
     }
     const GLuint vs = Compile(GL_VERTEX_SHADER, kGrassVs), fs = Compile(GL_FRAGMENT_SHADER, kGrassFs);
@@ -1084,6 +1085,7 @@ bool InitGrass() {
     sGrass.time = glGetUniformLocation(program, "uTime");
     sGrass.walker = glGetUniformLocation(program, "uWalker");
     sGrass.swap = glGetUniformLocation(program, "uSwap");
+    sGrass.swapBand = glGetUniformLocation(program, "uSwapBand");
     sGrass.farMatch = glGetUniformLocation(program, "uFarMatch");
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "uSpots"), 1);
@@ -1113,6 +1115,7 @@ bool InitGrass() {
     sGrass.pictureSize = glGetUniformLocation(program, "uPictureSize"); // uPicture stays at unit 0
     glGenVertexArrays(1, &sGrass.vao);
     glGenBuffers(1, &sGrass.vbo);
+    glGenBuffers(1, &sGrass.corners);
     glBindVertexArray(sGrass.vao);
     glBindBuffer(GL_ARRAY_BUFFER, sGrass.vbo);
     const GLsizei stride = sizeof(GrassVertex);
@@ -1196,6 +1199,9 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
         glBindBuffer(GL_ARRAY_BUFFER, sGrass.vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(field.vertices.size() * sizeof(GrassVertex)), field.vertices.data(),
                      GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sGrass.corners); // the vertex array keeps it
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(field.corners.size() * sizeof(uint32_t)),
+                     field.corners.data(), GL_STATIC_DRAW);
         sGrass.generation = field.generation;
     }
     glEnable(GL_SCISSOR_TEST);
@@ -1237,6 +1243,8 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
         if (&shape != used) {
             used = &shape;
             glUniform3f(sGrass.swap, swap, away ? 1.0f : 0.0f, shown->farDensity);
+            glUniform3f(sGrass.swapBand, away ? GrassSwap::kFarStarts : GrassSwap::kNearShrinks,
+                        away ? GrassSwap::kFarWhole : GrassSwap::kNearGone, GrassSwap::kSpread);
             const float same[3] = { 1.0f, 1.0f, 1.0f };
             glUniform3fv(sGrass.farMatch, 1, away ? shown->farMatch : same);
             if (shape.picture >= 0) {
@@ -1247,7 +1255,8 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
                 glUniform2f(sGrass.pictureSize, 0.0f, 0.0f);
             }
         }
-        glDrawArraysInstanced(GL_TRIANGLES, (GLint)shape.first, (GLsizei)shape.count, (GLsizei)copies);
+        glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)shape.count, GL_UNSIGNED_INT,
+                                (const void*)(shape.first * sizeof(uint32_t)), (GLsizei)copies);
     };
     for (const GrassRange& range : frame.ranges) {
         const GrassCell& cell = field.cells[range.cell];

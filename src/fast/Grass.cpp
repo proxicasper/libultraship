@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 
 namespace Fast {
 namespace {
@@ -14,7 +16,7 @@ constexpr uint32_t kMostPixels = 4096;      // along a side of a picture
 constexpr uint32_t kMostCorners = 100000;   // in one plant
 constexpr uint32_t kMostTriangles = 400000; // of painted ground
 constexpr float kMostDensity = 1000.0f;
-constexpr size_t kMostDrawn = 6000000; // vertices in a frame; beyond it GrassField::fullUpTo and the rest go down
+constexpr size_t kMostDrawn = 12000000; // corners in a frame; beyond it GrassField::swapReach and the rest go down
 constexpr float kFullAtLeast = 250.0f, kFullAtMost = 6000.0f; // GrassField::fullUpTo
 constexpr float kFarAtLeast = 1500.0f; // far shapes are flat: nearer than this it would show, above all from above
 constexpr size_t kMostGrown = 40000;   // plants in a frame, once the first view is filled
@@ -48,6 +50,13 @@ class GrassReader {
         }
         to.resize(to.size() + count);
         return Copy(to.data() + to.size() - count, count);
+    }
+    // The next bytes, without reading past them; empty when there aren't as many.
+    std::string_view Peek(size_t count) const {
+        return count > mData.size() - mOffset ? std::string_view() : std::string_view((const char*)&mData[mOffset], count);
+    }
+    void Skip(size_t count) {
+        mOffset += std::min(count, mData.size() - mOffset);
     }
     bool Ok() const {
         return mOk;
@@ -89,7 +98,8 @@ static void LookOf(const GrassField& field, const GrassShape& shape, float out[3
     const GrassPicture* picture = shape.picture >= 0 ? &field.pictures[shape.picture] : nullptr;
     float total = 0.0f, sum[3] = {};
     for (uint32_t i = 0; i < shape.count; i += 3) {
-        const GrassVertex* v = &field.vertices[shape.first + i];
+        const uint32_t* corner = &field.corners[shape.first + i];
+        const GrassVertex v[3] = { field.vertices[corner[0]], field.vertices[corner[1]], field.vertices[corner[2]] };
         float u[3], w[3];
         for (int a = 0; a < 3; a++) {
             u[a] = v[1].pos[a] - v[0].pos[a];
@@ -150,9 +160,13 @@ bool ReadPicture(GrassField& field, GrassReader& in, int32_t& index) {
     return in.Ok();
 }
 
+constexpr size_t kVertexBytes = 24; // in the file: position, colour, uv
+
 // The corners of a shape, how tall it is and how far it reaches.
 bool ReadShape(GrassField& field, GrassReader& in, float sway, GrassShape& shape, float& top, float& reach) {
-    shape.first = (uint32_t)field.vertices.size();
+    shape.first = (uint32_t)field.corners.size();
+    const uint32_t firstVertex = (uint32_t)field.vertices.size();
+    std::unordered_map<std::string_view, uint32_t> known; // the bytes of a vertex in the file, and which one it is
     shape.count = in.Read<uint32_t>();
     if (!in.Ok() || shape.count == 0 || shape.count % 3 != 0 || shape.count > kMostCorners) {
         return false;
@@ -160,6 +174,12 @@ bool ReadShape(GrassField& field, GrassReader& in, float sway, GrassShape& shape
     top = 1e-3f;
     reach = 0.0f;
     for (uint32_t i = 0; i < shape.count; i++) {
+        const auto [same, isNew] = known.try_emplace(in.Peek(kVertexBytes), (uint32_t)field.vertices.size());
+        field.corners.push_back(same->second);
+        if (!isNew) {
+            in.Skip(kVertexBytes);
+            continue;
+        }
         GrassVertex vertex = {};
         in.Copy(vertex.pos, 3);
         in.Copy(vertex.color, 4);
@@ -172,13 +192,150 @@ bool ReadShape(GrassField& field, GrassReader& in, float sway, GrassShape& shape
         reach = std::max({ reach, std::hypot(vertex.pos[0], vertex.pos[2]), -vertex.pos[1] });
         field.vertices.push_back(vertex);
     }
-    for (uint32_t i = shape.first; i < shape.first + shape.count; i++) {
+    for (size_t i = firstVertex; i < field.vertices.size(); i++) {
         field.vertices[i].height = std::clamp(field.vertices[i].pos[1] / top, 0.0f, 1.0f);
     }
     return true;
 }
 
-bool ReadPlant(GrassField& field, GrassReader& in, uint32_t version) {
+constexpr uint32_t kSharedVersion = 9; // from here on, the file has no ground, only where on the game's it is
+constexpr uint32_t kMostFiles = 10000, kLongestPath = 1000;
+constexpr float kWeakNormal = 0.1f; // a shorter one says nothing: the ground's shape is used (core/grass.py too)
+
+using GameFiles = std::vector<std::vector<GrassGameVertex>>;
+
+// The same as core/grass.py's POINT, SHARED_CORNER and SHARED_TRIANGLE.
+struct SharedPoint {
+    uint16_t file, vertices[3];
+    float share[2]; // how much of the second and the third vertex
+    uint32_t light;
+};
+struct SharedCorner {
+    uint32_t point;
+    uint8_t tint[3], height, where, unused[3];
+};
+struct SharedTriangle {
+    uint32_t id;
+    SharedCorner corners[3];
+};
+static_assert(sizeof(SharedPoint) == 20 && sizeof(SharedTriangle) == 40);
+
+bool ReadGameFiles(GrassReader& in, const GrassGameVertices& gameVertices, GameFiles& files) {
+    const uint32_t count = in.Read<uint32_t>();
+    if (!in.Ok() || count > kMostFiles) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t length = in.Read<uint32_t>();
+        std::vector<char> path;
+        if (!in.Ok() || length > kLongestPath || !in.Append(path, length)) {
+            return false;
+        }
+        files.push_back(gameVertices(std::string(path.begin(), path.end())));
+    }
+    return true;
+}
+
+bool Normalize(float v[3], float shortest) {
+    const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!(length > shortest)) {
+        return false;
+    }
+    for (int a = 0; a < 3; a++) {
+        v[a] /= length;
+    }
+    return true;
+}
+
+// Where a point is on the game's ground. False when that ground isn't there.
+bool OnGameGround(const GameFiles& files, const SharedPoint& point, GrassGroundCorner& corner) {
+    if (point.file >= files.size() || !Usable(point.share, 2)) {
+        return false;
+    }
+    const std::vector<GrassGameVertex>& vertices = files[point.file];
+    const GrassGameVertex* v[3];
+    for (int k = 0; k < 3; k++) {
+        if (point.vertices[k] >= vertices.size()) {
+            return false;
+        }
+        v[k] = &vertices[point.vertices[k]];
+    }
+    const float shares[3] = { 1.0f - point.share[0] - point.share[1], point.share[0], point.share[1] };
+    float normal[3] = {}, one[3], two[3];
+    for (int a = 0; a < 3; a++) {
+        corner.pos[a] = shares[0] * v[0]->pos[a] + shares[1] * v[1]->pos[a] + shares[2] * v[2]->pos[a];
+        normal[a] = shares[0] * v[0]->normal[a] + shares[1] * v[1]->normal[a] + shares[2] * v[2]->normal[a];
+        one[a] = v[1]->pos[a] - v[0]->pos[a];
+        two[a] = v[2]->pos[a] - v[0]->pos[a];
+    }
+    if (!point.light || !Normalize(normal, kWeakNormal)) {
+        for (int a = 0; a < 3; a++) {
+            normal[a] = one[(a + 1) % 3] * two[(a + 2) % 3] - one[(a + 2) % 3] * two[(a + 1) % 3];
+        }
+        if (!Normalize(normal, 0.0f)) {
+            return false;
+        }
+        if (normal[1] < 0.0f) { // grass only grows on ground, whose top is what counts
+            for (float& part : normal) {
+                part = -part;
+            }
+        }
+    }
+    for (int a = 0; a < 3; a++) {
+        corner.normal[a] = (int8_t)std::lround(std::clamp(normal[a], -1.0f, 1.0f) * 127.0f);
+    }
+    corner.light = point.light ? 255 : 0;
+    return true;
+}
+
+// The painted ground, laid on the game's. Triangles whose ground isn't there are left out.
+bool ReadSharedGround(GrassReader& in, const GameFiles& files, size_t most, std::vector<GrassGround>& ground) {
+    uint8_t color[4] = {};
+    in.Copy(color, 4);
+    const uint32_t pointCount = in.Read<uint32_t>();
+    std::vector<SharedPoint> points;
+    if (!in.Ok() || pointCount > 3 * kMostTriangles || !in.Append(points, pointCount)) {
+        return false;
+    }
+    const uint32_t triangleCount = in.Read<uint32_t>();
+    std::vector<SharedTriangle> triangles;
+    if (!in.Ok() || triangleCount > most || !in.Append(triangles, triangleCount)) {
+        return false;
+    }
+    std::vector<GrassGroundCorner> placed(points.size());
+    std::vector<bool> there(points.size());
+    for (size_t i = 0; i < points.size(); i++) {
+        there[i] = OnGameGround(files, points[i], placed[i]);
+        std::copy_n(color, 3, placed[i].ground);
+    }
+    for (const SharedTriangle& triangle : triangles) {
+        GrassGround laid = {};
+        laid.id = triangle.id;
+        bool whole = true;
+        for (int k = 0; k < 3; k++) {
+            const SharedCorner& corner = triangle.corners[k];
+            if (corner.point >= points.size()) {
+                return false;
+            }
+            whole = whole && there[corner.point];
+            laid.corners[k] = placed[corner.point];
+            std::copy_n(corner.tint, 3, laid.corners[k].tint);
+            laid.corners[k].height = corner.height;
+            laid.corners[k].where = corner.where;
+        }
+        if (whole) {
+            ground.push_back(laid);
+        }
+    }
+    return true;
+}
+
+bool ReadGround(GrassReader& in, size_t most, std::vector<GrassGround>& ground) {
+    const uint32_t triangles = in.Read<uint32_t>();
+    return in.Ok() && triangles <= most && in.Append(ground, triangles);
+}
+
+bool ReadPlant(GrassField& field, GrassReader& in, uint32_t version, const GameFiles& files) {
     GrassPlant plant = {};
     const float sway = std::clamp(in.Read<float>(), 0.0f, 1.0f);
     plant.rootBlend = std::clamp(in.Read<float>(), 0.0f, 1.0f);
@@ -229,9 +386,9 @@ bool ReadPlant(GrassField& field, GrassReader& in, uint32_t version) {
         top = std::max(top, farTop);
     }
     LookFromAfar(field, plant);
-    const uint32_t triangles = in.Read<uint32_t>();
+    const size_t most = kMostTriangles - field.ground.size();
     std::vector<GrassGround> ground;
-    if (!in.Ok() || triangles > kMostTriangles - field.ground.size() || !in.Append(ground, triangles)) {
+    if (!(version >= kSharedVersion ? ReadSharedGround(in, files, most, ground) : ReadGround(in, most, ground))) {
         return false;
     }
     std::map<std::pair<int, int>, std::vector<const GrassGround*>> places;
@@ -272,17 +429,21 @@ bool ReadPlant(GrassField& field, GrassReader& in, uint32_t version) {
     return in.Ok();
 }
 
-bool ReadField(GrassField& field, GrassReader& in) {
+bool ReadField(GrassField& field, GrassReader& in, const GrassGameVertices& gameVertices) {
     if (in.Read<uint32_t>() != 0x53415247) { // "GRAS"
         return false;
     }
     const uint32_t version = in.Read<uint32_t>();
-    if (version < 5 || version > 8) {
+    if (version < 5 || version > kSharedVersion) {
         return false;
     }
     const uint32_t plants = in.Read<uint32_t>();
+    GameFiles files;
+    if (version >= kSharedVersion && !ReadGameFiles(in, gameVertices, files)) {
+        return false;
+    }
     for (uint32_t i = 0; i < plants; i++) {
-        if (!ReadPlant(field, in, version)) {
+        if (!ReadPlant(field, in, version, files)) {
             return false;
         }
     }
@@ -291,6 +452,7 @@ bool ReadField(GrassField& field, GrassReader& in) {
 
 void Empty(GrassField& field) {
     field.vertices = {};
+    field.corners = {};
     field.pictures = {};
     field.plants = {};
     field.ground = {};
@@ -337,10 +499,10 @@ void ClearGrass(GrassField& field) {
     }
 }
 
-bool LoadGrass(GrassField& field, const std::vector<uint8_t>& data) {
+bool LoadGrass(GrassField& field, const std::vector<uint8_t>& data, const GrassGameVertices& gameVertices) {
     Empty(field);
     GrassReader in(data);
-    if (!ReadField(field, in)) {
+    if (!ReadField(field, in, gameVertices)) {
         Empty(field);
         return false;
     }
@@ -461,7 +623,7 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     // Nearest first: they are grown first, and hide what's behind them.
     std::sort(sSeen.begin(), sSeen.end());
     size_t grown = 0, drawn = 0;
-    bool anyFar = false;
+    bool swapsCloser = false; // a far shape could still take over closer by
     for (const auto& [distance, index] : sSeen) {
         GrassCell& cell = field.cells[index];
         if (cell.stamp == 0) {
@@ -484,7 +646,6 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
         if (copies > 0) {
             GrassRange range = { index, copies, 0, true, false };
             if (plant.farShape.count > 0) {
-                anyFar = true;
                 range.farCopies = (uint32_t)(std::min(end, upTo(plant.farDensity)) - cell.copies.begin());
                 float square = 0.0f; // to its furthest corner
                 for (int a = 0; a < 3; a++) {
@@ -492,8 +653,9 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
                     square += away * away;
                 }
                 const float swap = FarShapeFrom(plant, frame);
-                range.close = distance < swap * 1.15f; // the same 15% as in the shader
-                range.away = std::sqrt(square) > swap * 0.85f;
+                range.close = distance < swap * (GrassSwap::kNearGone + GrassSwap::kSpread);
+                range.away = std::sqrt(square) > swap * GrassSwap::kFarStarts;
+                swapsCloser |= swap > kFarAtLeast;
             }
             frame.ranges.push_back(range);
             drawn += (size_t)copies * (range.close ? plant.shape.count : 0) +
@@ -502,22 +664,22 @@ void SelectGrass(GrassField& field, const float m[4][4], GrassFrame& frame) {
     }
     // Little by little, so the edge of the grass never jumps.
     if (drawn > kMostDrawn) {
-        if (field.fullUpTo > kFullAtLeast) {
-            // Faster the further over it is: a thick field would be slow for seconds.
-            const float less = std::clamp(std::sqrt((float)kMostDrawn / drawn), 0.85f, 0.99f);
+        // Faster the further over it is: a thick field would be slow for seconds.
+        const float less = std::clamp(std::sqrt((float)kMostDrawn / drawn), 0.85f, 0.99f);
+        if (swapsCloser) {
+            field.swapReach *= less;
+        } else if (field.fullUpTo > kFullAtLeast) {
             field.fullUpTo = std::max(field.fullUpTo * less, kFullAtLeast);
-        } else if (anyFar && field.swapReach > 0.05f) {
-            field.swapReach = std::max(field.swapReach * 0.98f, 0.05f);
         } else {
             field.reach = std::max(field.reach * 0.98f, 0.15f);
         }
     } else if (drawn < kMostDrawn * 3 / 4) {
         if (field.reach < 1.0f) {
             field.reach = std::min(field.reach * 1.01f, 1.0f);
-        } else if (field.swapReach < 1.0f) {
-            field.swapReach = std::min(field.swapReach * 1.01f, 1.0f);
-        } else {
+        } else if (field.fullUpTo < kFullAtMost) {
             field.fullUpTo = std::min(field.fullUpTo * 1.01f, kFullAtMost);
+        } else {
+            field.swapReach = std::min(field.swapReach * 1.01f, 1.0f);
         }
     }
 }

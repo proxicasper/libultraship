@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
 // Painted grass: ground painted in Blender (the Artist Hub extension) on which small plants grow. Only the paint is
@@ -36,7 +38,7 @@ struct GrassPicture {
 };
 
 struct GrassShape {
-    uint32_t first, count; // in `vertices`
+    uint32_t first, count; // in `corners`
     int32_t picture;       // in `pictures`, or -1
 };
 
@@ -101,17 +103,18 @@ struct GrassWalker {
 
 struct GrassField {
     uint32_t generation = 0; // changes whenever another field is loaded
-    std::vector<GrassVertex> vertices;
+    std::vector<GrassVertex> vertices; // every one once
+    std::vector<uint32_t> corners;     // which vertex, three for each triangle
     std::vector<GrassPicture> pictures;
     std::vector<GrassPlant> plants;
     std::vector<GrassGround> ground;
     std::vector<GrassCell> cells;
     uint32_t stamps = 0;
     float reach = 1.0f; // how much of the distances below is used; less when too much is in view
-    // With too much in view, first the grass past this distance is thinned out (GrassShare), then the far shapes take
-    // over closer by (swapReach), and only then the grass ends closer by (reach).
-    float fullUpTo = 6000.0f; // in game units: every plant is drawn up to here
+    // With too much in view, first the far shapes take over closer by (swapReach), then the grass past a distance is
+    // thinned out (fullUpTo, GrassShare), and only then the grass ends closer by (reach).
     float swapReach = 1.0f;   // how much of GrassPlant::farFrom is used
+    float fullUpTo = 6000.0f; // in game units: every plant is drawn up to here
     // Set by the game every frame.
     float light[3] = { 1.0f, 1.0f, 1.0f };
     // The same light in parts, for ground that isn't flat: the light from everywhere, then two from a direction.
@@ -138,9 +141,17 @@ struct GrassField {
 };
 GrassField& GetGrassField();
 
+// One of the game's own vertices, for grass that comes without ground and grows on the player's copy of it.
+struct GrassGameVertex {
+    float pos[3];
+    float normal[3]; // about 1 long; only means something where the game lights the ground
+};
+// The vertices of one of the game's vertex files; empty when it isn't there.
+using GrassGameVertices = std::function<std::vector<GrassGameVertex>(const std::string& path)>;
+
 // `data` as the Blender extension writes it (core/grass.py says how). False when it can't be read; the field is
 // then empty.
-bool LoadGrass(GrassField& field, const std::vector<uint8_t>& data);
+bool LoadGrass(GrassField& field, const std::vector<uint8_t>& data, const GrassGameVertices& gameVertices);
 void ClearGrass(GrassField& field);
 // Puts the plants on a cell's ground: the same ones as Blender shows (core/grass.py, scatter).
 void GrowGrass(GrassField& field, GrassCell& cell);
@@ -172,6 +183,15 @@ inline float GrassShare(float distance, float fullUpTo) {
     const float share = fullUpTo / (distance > fullUpTo ? distance : fullUpTo);
     return share * share;
 }
+
+// How a plant's far shape takes over, as shares of the distance where it does (FarShapeFrom). The far shapes come up
+// among plants that are all still there, and only then do those shrink away, each at its own distance: nothing appears
+// on bare ground, and no line moves across the field.
+struct GrassSwap {
+    static constexpr float kFarStarts = 0.65f, kFarWhole = 0.85f;  // the far shapes grow
+    static constexpr float kNearShrinks = 0.85f, kNearGone = 1.1f; // the plants themselves shrink
+    static constexpr float kSpread = 0.15f;                        // how much later the last ones do
+};
 
 // Where a plant's far shape takes over in this frame; 0: it has none.
 float FarShapeFrom(const GrassPlant& plant, const GrassFrame& frame);
