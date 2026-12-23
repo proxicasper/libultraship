@@ -156,12 +156,13 @@ struct PostFxSettings {
     float camRight[3] = { 1.0f, 0.0f, 0.0f };
     float camUp[3] = { 0.0f, 1.0f, 0.0f };
 
-    // Depth of field, for photo mode.
+    // Depth of field, for photo mode (PhotoMode.cpp) and the ocarina (OcarinaCamera.cpp).
     bool depthOfField = false;
     float dofFocus = 200.0f; // distance to what's in focus, in game units
     float dofRange = 20.0f;  // how far in front of and behind it things are sharp too
     float dofBlur = 0.015f;  // how far a point far behind it spreads, in screen heights
     float dofNear = 10.0f, dofFar = 12800.0f; // the camera's
+    float dofBars = 0.0f; // the height of each black bar above and below the picture, in screen heights: kept sharp
 
     bool water = false; // Water.h: needs the picture so far, like the rest here
 

@@ -842,16 +842,30 @@ out float vFog;
 }
 )GLSL";
 
-// Contrast for the plants and the ground under them, shared so the two always match. 1: unchanged.
-#define GRASS_CONTRAST R"GLSL(
-const vec3 kContrastMiddle = vec3(0.5); // the grey that stays the same as contrast changes
+// Contrast and saturation for the plants and the ground under them, shared so the two always match. 1: unchanged.
+#define GRASS_ADJUST R"GLSL(
+const float kContrastMiddle = 0.5; // the brightness that stays the same as contrast changes
 uniform float uContrast;
+uniform float uSaturation;
+float valueOf(vec3 color) {
+    return dot(color, vec3(0.299, 0.587, 0.114));
+}
+// Only moves light and dark apart: all three channels are scaled by the same amount, so the hue and the saturation stay.
 vec3 withContrast(vec3 color) {
-    return clamp(kContrastMiddle + (color - kContrastMiddle) * uContrast, 0.0, 1.0);
+    float value = max(valueOf(color), 0.001);
+    float wanted = max(kContrastMiddle + (value - kContrastMiddle) * uContrast, 0.0);
+    float brightest = max(max(color.r, color.g), max(color.b, 0.001));
+    return color * min(wanted / value, max(1.0 / brightest, 1.0)); // no channel runs past full
+}
+vec3 withSaturation(vec3 color) {
+    return clamp(mix(vec3(valueOf(color)), color, uSaturation), 0.0, 1.0);
+}
+vec3 adjusted(vec3 color) {
+    return withSaturation(withContrast(color));
 }
 )GLSL"
 
-const char* kGrassFs = POSTFX_GLSL_VERSION GRASS_CONTRAST R"GLSL(
+const char* kGrassFs = POSTFX_GLSL_VERSION GRASS_ADJUST R"GLSL(
 in vec2 vUv;
 in vec3 vColor;
 in vec3 vGround;
@@ -879,7 +893,7 @@ void main() {
     if (uRootBlend > 0.0) {
         color = mix(vGround, color, smoothstep(0.0, uRootBlend, vHeight));
     }
-    oColor = vec4(mix(withContrast(color), uFogColor, vFog), vTold);
+    oColor = vec4(mix(adjusted(color), uFogColor, vFog), vTold);
 }
 )GLSL";
 
@@ -913,7 +927,7 @@ void main() {
 }
 )GLSL";
 
-const char* kGrassGroundFs = POSTFX_GLSL_VERSION GRASS_UNDER GRASS_CONTRAST R"GLSL(
+const char* kGrassGroundFs = POSTFX_GLSL_VERSION GRASS_UNDER GRASS_ADJUST R"GLSL(
 in vec3 vPos;
 in vec3 vTint;
 in vec3 vNormal;
@@ -961,7 +975,7 @@ void main() {
     // Calm where plants stand on it; where they are left out, it has to look like them.
     float busy = mix(0.25, 1.0, missing);
     float look = 1.0 + (0.06 + clumps * (0.25 + uCover.z) + grain * 0.75) * busy + (vGust - 0.45) * 0.3 * min(uWind.z, 1.0);
-    vec3 color = mix(withContrast(min(uPlant * vTint * light * look, vec3(1.0))), uFogColor, vFog);
+    vec3 color = mix(adjusted(min(uPlant * vTint * light * look, vec3(1.0))), uFogColor, vFog);
     // Light that got caught in the plants doesn't reach the ground.
     float shade = kUnderShade * (1.0 - exp(-(uCover.x + uCover.y) * grown)) * (1.0 - vFog) * (1.0 - missing);
     oColor = vec4(color * cover, 1.0 - (1.0 - cover) * (1.0 - shade));
@@ -977,7 +991,7 @@ struct GrassGl {
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, swapBand, farMatch, plantColor, fullUpTo, shine, contrast, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, swapBand, farMatch, plantColor, fullUpTo, shine, contrast, saturation, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -1104,6 +1118,7 @@ bool InitGrass() {
     sGrass.loose = glGetUniformLocation(program, "uLoose");
     sGrass.rootBlend = glGetUniformLocation(program, "uRootBlend");
     sGrass.contrast = glGetUniformLocation(program, "uContrast");
+    sGrass.saturation = glGetUniformLocation(program, "uSaturation");
     sGrass.ambient = glGetUniformLocation(program, "uAmbient");
     sGrass.sunDirection = glGetUniformLocation(program, "uSunDirection");
     sGrass.sunColor = glGetUniformLocation(program, "uSunColor");
@@ -1217,6 +1232,7 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUniform1f(sGrass.time, frame.time);
     glUniform1f(sGrass.shine, field.windShine);
     glUniform1f(sGrass.contrast, field.contrast);
+    glUniform1f(sGrass.saturation, field.saturation);
     glUniform1f(sGrass.fullUpTo, frame.fullUpTo);
     const GrassWalker& walker = field.walker;
     const bool walked = !walker.spots.empty();
@@ -1308,6 +1324,7 @@ void GfxRenderingAPIOGL::DrawGrassGround(const GrassField& field, const GrassFra
     glUniform2f(at("uFog"), frame.fogMul, frame.fogOffset);
     glUniform3fv(at("uFogColor"), 1, frame.fogColor);
     glUniform1f(at("uContrast"), field.contrast);
+    glUniform1f(at("uSaturation"), field.saturation);
     glUniform4fv(at("uWind"), 1, frame.wind);
     glUniform1f(at("uTime"), frame.time);
     glUniform3fv(at("uCelLit"), 1, field.celLit);

@@ -421,13 +421,13 @@ float3 surfaceStep(float2 uv, float3 pos, float depth, float2 px) {
     return ahead < behind ? worldAt(uv + px) - pos : pos - worldAt(uv - px);
 }
 
-// How far a pixel sticks out from what's on both sides of it, right and left (or down and up), in game units: 0 on any
-// surface, a lot in a gap between two blades of grass, where surfaceStep has nothing to go by.
+// How far a pixel is from carrying on what's beside it, right and left (or down and up), in pixels: 0 on a flat surface
+// from any angle, a lot in a gap between two blades of grass or on their edges, where surfaceStep has little to go by.
 float standsApart(float2 uv, float2 px) {
-    float here = linearDepth(DEPTH(uv));
-    float ahead = abs(2.0 * linearDepth(DEPTH(uv + px)) - linearDepth(DEPTH(uv + 2.0 * px)) - here);
-    float behind = abs(2.0 * linearDepth(DEPTH(uv - px)) - linearDepth(DEPTH(uv - 2.0 * px)) - here);
-    return min(ahead, behind);
+    float here = DEPTH(uv);
+    float bend = DEPTH(uv + px) + DEPTH(uv - px) - 2.0 * here; // depths as stored run straight along a flat surface
+    float dist = linearDepth(here);
+    return abs(linearDepth(here - bend) - dist) / max(dist * P[0].y, 0.001);
 }
 
 // The colour of light this bright: all other light, with as much of the main light as that takes. Light stops at full,
@@ -475,9 +475,10 @@ float3 shadowTint(float2 uv) {
     }
     if (known) {
         // In a gap a pixel wide the direction above is a guess, which can lead into the ground and make a black speck.
-        // Straight to the light instead: only what stands in the way makes a shadow there.
+        // Toward the eye instead, and a little up: that way is always open, as the pixel can be seen.
+        float3 open = normalize(toEye / max(length(toEye), 1.0) + float3(0.0, 0.5, 0.0));
         float apart = max(standsApart(uv, float2(px.x, 0.0)), standsApart(uv, float2(0.0, px.y)));
-        from = lerp(from, pos + P[31].xyz * texel * 4.0, smoothstep(0.5, 2.0, apart));
+        from = lerp(from, pos + open * texel * 4.0, smoothstep(0.3, 1.0, apart));
     }
     float4 place = shadowPlace(from);
     float shade = place.w > 1.5 ? 0.0 : 1.0 - lightReaching(place);
@@ -521,31 +522,33 @@ float blurCircle(float dist) {
     return min(max(abs(dist - P[39].x) - P[39].y, 0.0) / max(dist, 1.0) * P[39].z, P[39].w);
 }
 
-// Depth of field: the average of everything around that spreads as far as here.
-float3 depthOfField(float2 uv) {
+// Depth of field: the average of everything around that spreads as far as here. The picture's alpha says how much of a
+// pixel is the world (1) and how much is drawn over it (0: the HUD, black bars), which stays sharp and doesn't spread.
+float4 depthOfField(float2 uv) {
     float here = linearDepth(DEPTH(uv));
     float scale = P[0].w;
     float hereSize = blurCircle(here) * scale;
     float most = P[39].w * scale;
-    float3 sum = TEX(uTex0, uv).rgb;
-    sum *= sum; // squared, about linear light, so bright spots stay bright
+    float4 mine = TEX(uTex0, uv);
+    float3 sum = mine.rgb * mine.rgb; // squared, about linear light, so bright spots stay bright
     float total = 1.0;
     int count = int(P[0].z + 0.5);
     FX_LOOP for (int i = 0; i < count; i++) {
         float r = most * sqrt((float(i) + 0.5) / float(count));
         float a = float(i) * 2.39996323;
         float2 at = uv + float2(cos(a), sin(a)) * r * P[0].xy;
-        float3 c = TEX(uTex0, at).rgb;
+        float4 c = TEX(uTex0, at);
         float there = linearDepth(DEPTH(at));
         float size = blurCircle(there) * scale;
         // What's further away can't spread over something sharp in front of it.
         if (there > here) {
             size = min(size, hereSize * 2.0);
         }
-        sum += lerp(sum / total, c * c, smoothstep(r - 0.5, r + 0.5, size));
+        sum += lerp(sum / total, c.rgb * c.rgb, smoothstep(r - 0.5, r + 0.5, size) * c.a);
         total += 1.0;
     }
-    return sqrt(sum / total);
+    bool more = P[0].w >= 1.0; // the second, smaller disc still needs to know; after it the picture is whole
+    return float4(lerp(mine.rgb, sqrt(sum / total), mine.a), more ? mine.a : 1.0);
 }
 
 // vUv runs from (0, 0) at the first row of the texture (the top of the screen); fragCoord is in pixels.
@@ -630,7 +633,7 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
     }
     if (PASS == 11) {
         // 11: depth of field
-        return float4(depthOfField(vUv), 1.0);
+        return depthOfField(vUv);
     }
     // 10: composite
     float3 src = TEX(uTex0, vUv).rgb;
@@ -678,7 +681,12 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
     if (P[7].y > 0.5) {
         c = adjust(saturate(c), hud);
     }
-    return float4(saturate(c), 1.0);
+    float alpha = 1.0;
+    if (P[0].z > 0.5) { // for depthOfField, which comes next
+        bool bar = min(vUv.y, 1.0 - vUv.y) < P[0].w;
+        alpha = bar ? 0.0 : keep;
+    }
+    return float4(saturate(c), alpha);
 }
 )FX";
 

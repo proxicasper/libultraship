@@ -93,7 +93,8 @@ constexpr int kPostFxInputs = 8;
 //  P[37] lamp position, radius
 //  P[38] lamp colour, strength of its shadows
 //  P[39] depth of field: focus distance, sharp range around it, blur far behind it, most blur (pixels)
-//        (its passes have how many samples and how much of the blur in P[0].zw)
+//        (its passes have how many samples and how much of the blur in P[0].zw; the composite before them has
+//        whether they follow, and the height of the black bars)
 constexpr int kPostFxParams = 40;
 
 struct PostFxPass {
@@ -363,11 +364,12 @@ template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const Pos
             P[2][3] = zFar;
             P[31][3] = s.godlightStrength * s.shadowContrast;
         }
-        run(POSTFX_PASS_COMPOSITE, POSTFX_OUT, POSTFX_SOURCE, 0, 0,
+        const bool depthOfField = s.depthOfField && f.hasDepth;
+        run(POSTFX_PASS_COMPOSITE, POSTFX_OUT, POSTFX_SOURCE, depthOfField ? 1.0f : 0.0f, s.dofBars,
             { POSTFX_SOURCE, s.bloom ? POSTFX_HALF0 : POSTFX_NONE, s.bloom ? POSTFX_QUARTER0 : POSTFX_NONE,
               f.hasHudSnapshot ? POSTFX_HUD_SNAPSHOT : POSTFX_NONE, depth, ao ? POSTFX_AO0 : POSTFX_NONE,
               air ? POSTFX_AIR0 : POSTFX_NONE, godlight ? POSTFX_SUN1 : POSTFX_NONE });
-        if (s.depthOfField && f.hasDepth) {
+        if (depthOfField) {
             // A wide disc of samples, then a small one that fills the gaps between them.
             constexpr float kSamples = 160.0f;
             P[2][2] = s.dofNear;
