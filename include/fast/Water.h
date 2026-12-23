@@ -29,7 +29,7 @@ struct WaterField {
     // from kRockFoam away. Four values each place, for up to four heights of water.
     static constexpr float kRockFoam = 110.0f;
     struct Rocks {
-        std::vector<uint8_t> near;
+        std::vector<uint8_t> closeness;
         int width = 0, height = 0;
         float left = 0.0f, back = 0.0f, size = 1.0f; // x and z where it starts, and how wide each place is
         float surfaces[4] = { -1e6f, -1e6f, -1e6f, -1e6f };

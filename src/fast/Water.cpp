@@ -149,12 +149,12 @@ bool RoundWaterfall(Waterfall& fall, const std::vector<std::array<float, 3>>& pl
     const Level rim = at(top), low = at(fall.foot);
     for (const float t : { 0.2f, 0.4f, 0.6f, 0.8f }) {
         for (const float side : { -1.0f, 1.0f }) {
-            for (const float far : { 25.0f, 60.0f }) {
+            for (const float beyond : { 25.0f, 60.0f }) {
                 float x, z;
-                point(rim.least + (rim.most - rim.least) * t, rim.forward + side * far, &x, &z);
+                point(rim.least + (rim.most - rim.least) * t, rim.forward + side * beyond, &x, &z);
                 const float there = SurfaceAt(surfaces, x, top, z) ? 1.0f : 0.0f;
                 above += side * there;
-                point(low.least + (low.most - low.least) * t, low.forward + side * far, &x, &z);
+                point(low.least + (low.most - low.least) * t, low.forward + side * beyond, &x, &z);
                 votes += side * ((SurfaceAt(surfaces, x, fall.foot, z) ? 1.0f : 0.0f) - 2.0f * there);
             }
         }
@@ -458,7 +458,7 @@ void FindShore(WaterFrame& frame) {
 
 void FindRocks(WaterField& field, const std::vector<std::array<float, 3>>& corners) {
     WaterField::Rocks& rocks = field.rocks;
-    rocks.near.clear();
+    rocks.closeness.clear();
     rocks.width = rocks.height = 0;
     rocks.version++;
     std::fill(rocks.surfaces, rocks.surfaces + 4, -1e6f);
@@ -511,7 +511,7 @@ void FindRocks(WaterField& field, const std::vector<std::array<float, 3>>& corne
     rocks.size = size;
     rocks.width = (int)ceilf(wide / size);
     rocks.height = (int)ceilf(deep / size);
-    rocks.near.assign((size_t)rocks.width * rocks.height * 4, 0);
+    rocks.closeness.assign((size_t)rocks.width * rocks.height * 4, 0);
     for (const Line& line : lines) {
         const float dx = line.x[1] - line.x[0], dz = line.z[1] - line.z[0], all = dx * dx + dz * dz;
         const int x0 = std::max((int)((std::min(line.x[0], line.x[1]) - kFar - left) / size), 0);
@@ -524,8 +524,8 @@ void FindRocks(WaterField& field, const std::vector<std::array<float, 3>>& corne
                 const float t = all > 0.0f ? std::clamp((px * dx + pz * dz) / all, 0.0f, 1.0f) : 0.0f;
                 const float away = hypotf(px - dx * t, pz - dz * t);
                 if (away < kFar) {
-                    uint8_t& near = rocks.near[((size_t)z * rocks.width + x) * 4 + line.height];
-                    near = std::max(near, (uint8_t)((1.0f - away / kFar) * 255.0f));
+                    uint8_t& closeness = rocks.closeness[((size_t)z * rocks.width + x) * 4 + line.height];
+                    closeness = std::max(closeness, (uint8_t)((1.0f - away / kFar) * 255.0f));
                 }
             }
         }

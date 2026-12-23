@@ -83,10 +83,10 @@ void LookFromAfar(const GrassField& field, GrassPlant& plant) {
         plant.farMatch[c] = 1.0f;
     }
     if (plant.farShape.count > 0) {
-        float far[3];
-        LookOf(field, plant.farShape, far, nullptr, nullptr);
+        float distant[3];
+        LookOf(field, plant.farShape, distant, nullptr, nullptr);
         for (int c = 0; c < 3; c++) {
-            plant.farMatch[c] = far[c] > 0.01f ? std::clamp(plant.color[c] / far[c], 0.4f, 2.5f) : 1.0f;
+            plant.farMatch[c] = distant[c] > 0.01f ? std::clamp(plant.color[c] / distant[c], 0.4f, 2.5f) : 1.0f;
         }
     }
 }
@@ -690,11 +690,11 @@ void StepWalker(GrassWalker& walker, float seconds) {
     if (seconds <= 0.0f || (!walker.here && walker.spots.empty())) {
         return;
     }
-    float far = 0.0f;
+    float reach = 0.0f;
     for (int c = 0; c < 3; c++) {
-        far = std::max(far, fabsf(walker.feet[c] - walker.at[c]));
+        reach = std::max(reach, fabsf(walker.feet[c] - walker.at[c]));
     }
-    if (walker.spots.empty() || (walker.here && far > 200.0f)) { // just arrived, or put somewhere else
+    if (walker.spots.empty() || (walker.here && reach > 200.0f)) { // just arrived, or put somewhere else
         walker.spots.assign(N * N, { { 0.0f, 0.0f }, 0.0f, walker.feet[1] });
         walker.speeds.assign(N * N * 2, 0.0f);
         walker.places.assign(N * N * 2, INT32_MIN);

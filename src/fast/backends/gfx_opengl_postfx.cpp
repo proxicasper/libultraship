@@ -2119,12 +2119,12 @@ void BindRocks(const WaterField::Rocks& rocks) {
     }
     sWater.rocksVersion = rocks.version;
     const uint8_t none[4] = { 0, 0, 0, 0 };
-    const bool any = !rocks.near.empty();
+    const bool any = !rocks.closeness.empty();
     GLint row;
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &row);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, any ? rocks.width : 1, any ? rocks.height : 1, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, any ? rocks.near.data() : none);
+                 GL_UNSIGNED_BYTE, any ? rocks.closeness.data() : none);
     glPixelStorei(GL_UNPACK_ALIGNMENT, row);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

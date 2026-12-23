@@ -2335,11 +2335,11 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                     for (int c = 0; c < 3; c++) {
                         p[c] = low[0]->casterPos[c] + (low[1]->casterPos[c] - low[0]->casterPos[c]) * t;
                     }
-                    bool near = false;
+                    bool seen = false;
                     for (const auto& f : mFallsSeen) {
-                        near = near || (fabsf(f[0] - p[0]) < 40.0f && fabsf(f[1] - p[1]) < 20.0f && fabsf(f[2] - p[2]) < 40.0f);
+                        seen = seen || (fabsf(f[0] - p[0]) < 40.0f && fabsf(f[1] - p[1]) < 20.0f && fabsf(f[2] - p[2]) < 40.0f);
                     }
-                    if (!near && mFallsSeen.size() < WaterFrame::kFalls) {
+                    if (!seen && mFallsSeen.size() < WaterFrame::kFalls) {
                         mFallsSeen.push_back(
                             { p[0], p[1], p[2], low[2]->casterPos[1] - low[0]->casterPos[1] });
                     }
