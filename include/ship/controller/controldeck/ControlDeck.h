@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ControlPort.h"
+#include <unordered_set>
 #include <vector>
 #include "ship/config/Config.h"
 #include "ship/controller/controldevice/controller/mapping/keyboard/KeyboardScancodes.h"
@@ -83,6 +84,21 @@ class ControlDeck {
     /** @brief Returns true if any blocker has blocked gamepad game input. */
     bool GamepadGameInputBlocked();
 
+    /**
+     * @brief Takes the right stick and some gamepad buttons away from the game while something else uses them.
+     *
+     * Everything else on the gamepad keeps working in the game. Call again with false and no buttons to give them back.
+     * @param rightStick Whether the game should stop seeing the right stick.
+     * @param sdlButtons The SDL_GameControllerButton values the game should stop seeing.
+     */
+    void KeepFromGame(bool rightStick, const std::unordered_set<int32_t>& sdlButtons);
+
+    /** @brief Returns true while the right stick is kept from the game. */
+    bool RightStickKeptFromGame();
+
+    /** @brief Returns true while this SDL gamepad button is kept from the game. */
+    bool ButtonKeptFromGame(int32_t sdlButton);
+
     /** @brief Returns true if any blocker has blocked keyboard game input. */
     bool KeyboardGameInputBlocked();
 
@@ -140,6 +156,8 @@ class ControlDeck {
   private:
     uint8_t* mControllerBits = nullptr;
     std::unordered_map<int32_t, bool> mGameInputBlockers;
+    bool mRightStickKept = false;
+    std::unordered_set<int32_t> mKeptButtons;
     std::shared_ptr<ConnectedPhysicalDeviceManager> mConnectedPhysicalDeviceManager;
     std::shared_ptr<GlobalSDLDeviceSettings> mGlobalSDLDeviceSettings;
     std::shared_ptr<ControllerDefaultMappings> mControllerDefaultMappings;

@@ -3606,6 +3606,7 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
 
 void Interpreter::GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry, uint8_t tile, int16_t uls,
                                         int16_t ult, int16_t dsdx, int16_t dtdy, bool flip) {
+    ShiftRect(ulx, lrx);
     // printf("render %d at %d\n", tile, lrx);
     uint64_t saved_combine_mode = mRdp->combine_mode;
     if ((mRdp->other_mode_h & (3U << G_MDSFT_CYCLETYPE)) == G_CYC_COPY) {
@@ -3718,7 +3719,15 @@ void Interpreter::GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_
     mRdp->first_tile_index = saved_tile;
 }
 
+// Moves a rectangle's U10.2 left and right edges by mRectShiftX.
+void Interpreter::ShiftRect(int32_t& ulx, int32_t& lrx) const {
+    const int32_t by = (int32_t)std::lround(mRectShiftX * 4.0f);
+    ulx += by;
+    lrx += by;
+}
+
 void Interpreter::GfxDpFillRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry) {
+    ShiftRect(ulx, lrx);
     if (mRdp->color_image_address == mRdp->z_buf_address) {
         // Fullscreen Z clears are redundant — already done by glClear at frame start.
         bool isFullScreen = (ulx <= 0 && uly <= 0 && lrx >= (int32_t)(mNativeDimensions.width - 1) * 4 &&
@@ -5397,6 +5406,25 @@ void Interpreter::CaptureSkyCamera(const float viewProjection[4][4]) {
     fx.haveCamera = true;
 }
 
+// Artist Hub: answers a picture asked for (Fast::PictureRequest) from framebuffer fbId as it is now, so it is the
+// sharp world even when it is about to be blurred behind the pause screen.
+static void AnswerPictureFrom(Interpreter* gfx, int fbId) {
+    PictureRequest& picture = GetPictureRequest();
+    if (picture.width == 0) {
+        return;
+    }
+    const uint32_t width = gfx->mCurDimensions.width, height = gfx->mCurDimensions.height;
+    std::vector<uint8_t> rgba;
+    if (!gfx->mRapi->ReadPicture(gfx->mRapi->GetFramebufferTextureId(fbId), width, height, rgba)) {
+        return; // the usual way, at the end of the frame
+    }
+    const auto done = std::move(picture.done);
+    picture = {};
+    if (done) {
+        done(std::move(rgba), width, height);
+    }
+}
+
 bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = *cmd0;
@@ -5408,6 +5436,11 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
         gfx->CaptureSkyCamera(gfx->mRsp->MP_matrix);
     }
     gfx->CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
+    const int pauseFb = GetPostFxSettings().pauseBlurFb;
+    if (pauseFb >= 0 && (int)C0(11, 11) == pauseFb) {
+        AnswerPictureFrom(gfx, pauseFb);
+        gfx->mRapi->BlurFramebuffer(pauseFb, GetPostFxSettings().pauseBlurStrength);
+    }
     if (skyFb >= 0 && (int)C0(11, 11) == skyFb && GetPostFxSettings().modernSky && GetPostFxSettings().haveCamera) {
         // The modern sky takes the place of the copied one; the game then draws this framebuffer
         // over its own sky, so whatever it draws next blends with it.
@@ -5641,6 +5674,16 @@ bool gfx_set_tile_size_lerp_handler_rdp(F3DGfx** cmd0) {
     gfx->mRdp->textures_changed[0] = true;
     gfx->mRdp->textures_changed[1] = true;
 
+    return false;
+}
+
+bool gfx_rect_shift_lerp_handler_rdp(F3DGfx** cmd0) {
+    Interpreter* gfx = mInstance.lock().get();
+    float from, to;
+    memcpy(&from, &(*cmd0)->words.w1, sizeof(float));
+    ++(*cmd0);
+    memcpy(&to, &(*cmd0)->words.w0, sizeof(float));
+    gfx->mRectShiftX = from + gfx->mInterpolationT * (to - from);
     return false;
 }
 
@@ -5963,6 +6006,7 @@ static constexpr UcodeHandler rdpHandlers = {
     { RDP_G_SETTILESIZE_INTERP,
       { "G_SETTILESIZE_INTERP", gfx_set_tile_size_interp_handler_rdp } },                     // G_SETTILESIZE_INTERP
     { RDP_G_SETTILESIZE_LERP, { "G_SETTILESIZE_LERP", gfx_set_tile_size_lerp_handler_rdp } }, // G_SETTILESIZE_LERP
+    { RDP_G_RECTSHIFT_LERP, { "G_RECTSHIFT_LERP", gfx_rect_shift_lerp_handler_rdp } },         // G_RECTSHIFT_LERP
     { RDP_G_TEXRECT, { "G_TEXRECT", gfx_tex_rect_and_flip_handler_rdp } },                    // G_TEXRECT (-28)
     { RDP_G_TEXRECTFLIP, { "G_TEXRECTFLIP", gfx_tex_rect_and_flip_handler_rdp } },            // G_TEXRECTFLIP (-27)
     { RDP_G_RDPLOADSYNC, { "mRdpLOADSYNC", gfx_stubbed_command_handler } },                   // mRdpLOADSYNC (-26)
@@ -6526,6 +6570,7 @@ void Interpreter::Film() {
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
     SpReset();
+    mRectShiftX = 0.0f;
     mRapi->SetArtistView(0);
     mViewCleared = false;
 

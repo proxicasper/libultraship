@@ -565,6 +565,7 @@ class Interpreter {
     void GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_t ulx, int32_t uly, int16_t uls, int16_t ult,
                              int32_t lrx, int32_t lry, int16_t lrs, int16_t lrt);
     void GfxDpFillRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry);
+    void ShiftRect(int32_t& ulx, int32_t& lrx) const;
     void GfxDpSetZImage(void* zBufAddr);
     void GfxDpSetColorImage(uint32_t format, uint32_t size, uint32_t width, void* address);
     void GfxSpSetOtherMode(uint32_t shift, uint32_t num_bits, uint64_t mode);
@@ -659,6 +660,8 @@ class Interpreter {
     // 0 = previous tick, 1 = current tick. Set by the port before each
     // DrawAndRunGraphicsCommands call, like mInterpolationIndex.
     float mInterpolationT = 1.0f;
+    // Added to the x of every rectangle, in screen pixels (G_RECTSHIFT_LERP).
+    float mRectShiftX = 0.0f;
 };
 
 void gfx_set_target_ucode(UcodeHandlers ucode);

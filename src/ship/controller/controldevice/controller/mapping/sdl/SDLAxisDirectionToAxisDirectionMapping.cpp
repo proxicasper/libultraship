@@ -19,7 +19,7 @@ SDLAxisDirectionToAxisDirectionMapping::SDLAxisDirectionToAxisDirectionMapping(u
 }
 
 float SDLAxisDirectionToAxisDirectionMapping::GetNormalizedAxisDirectionValue() {
-    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
+    if (BlockedFromGame()) {
         return 0.0f;
     }
 

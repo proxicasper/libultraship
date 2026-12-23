@@ -15,7 +15,7 @@ SDLAxisDirectionToButtonMapping::SDLAxisDirectionToButtonMapping(uint8_t portInd
 }
 
 void SDLAxisDirectionToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
-    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
+    if (BlockedFromGame()) {
         return;
     }
 

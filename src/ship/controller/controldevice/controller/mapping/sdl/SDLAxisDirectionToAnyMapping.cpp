@@ -2,6 +2,8 @@
 
 #include "ship/utils/StringHelper.h"
 #include "ship/window/gui/IconsFontAwesome4.h"
+#include "ship/controller/controldeck/ControlDeck.h"
+#include "ship/Context.h"
 
 namespace Ship {
 SDLAxisDirectionToAnyMapping::SDLAxisDirectionToAnyMapping(int32_t sdlControllerAxis, int32_t axisDirection)
@@ -52,5 +54,12 @@ bool SDLAxisDirectionToAnyMapping::AxisIsTrigger() {
 bool SDLAxisDirectionToAnyMapping::AxisIsStick() {
     return mControllerAxis == SDL_CONTROLLER_AXIS_LEFTX || mControllerAxis == SDL_CONTROLLER_AXIS_LEFTY ||
            mControllerAxis == SDL_CONTROLLER_AXIS_RIGHTX || mControllerAxis == SDL_CONTROLLER_AXIS_RIGHTY;
+}
+
+bool SDLAxisDirectionToAnyMapping::BlockedFromGame() {
+    const auto deck = Context::GetRawInstance()->GetControlDeck();
+    const bool rightStick =
+        mControllerAxis == SDL_CONTROLLER_AXIS_RIGHTX || mControllerAxis == SDL_CONTROLLER_AXIS_RIGHTY;
+    return deck->GamepadGameInputBlocked() || (rightStick && deck->RightStickKeptFromGame());
 }
 } // namespace Ship

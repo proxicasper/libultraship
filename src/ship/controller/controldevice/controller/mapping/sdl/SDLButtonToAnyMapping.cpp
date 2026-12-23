@@ -2,6 +2,8 @@
 
 #include "ship/utils/StringHelper.h"
 #include "ship/window/gui/IconsFontAwesome4.h"
+#include "ship/controller/controldeck/ControlDeck.h"
+#include "ship/Context.h"
 
 namespace Ship {
 SDLButtonToAnyMapping::SDLButtonToAnyMapping(int32_t sdlControllerButton)
@@ -68,5 +70,10 @@ std::string SDLButtonToAnyMapping::GetGenericButtonName() {
 
 std::string SDLButtonToAnyMapping::GetPhysicalDeviceName() {
     return "SDL Gamepad";
+}
+
+bool SDLButtonToAnyMapping::BlockedFromGame() {
+    const auto deck = Context::GetRawInstance()->GetControlDeck();
+    return deck->GamepadGameInputBlocked() || deck->ButtonKeptFromGame(mControllerButton);
 }
 } // namespace Ship

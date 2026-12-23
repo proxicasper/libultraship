@@ -14,7 +14,7 @@ SDLButtonToButtonMapping::SDLButtonToButtonMapping(uint8_t portIndex, CONTROLLER
 }
 
 void SDLButtonToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
-    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
+    if (BlockedFromGame()) {
         return;
     }
 

@@ -111,6 +111,7 @@ struct PostFxFrame {
     bool hasSkySnapshot;
     bool hasDepth;
     bool hasShadowMap = false;
+    bool menuBlurPasses = true; // false when the backend blurs the menu background itself
 };
 
 inline bool PostFxWantsDepth(const PostFxSettings& s) {
@@ -382,7 +383,7 @@ template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const Pos
 
     // Menu background: the shown frame blurred at a quarter of its size, then smoothed back up
     // to half size so it shows as a soft blur rather than blocks when stretched over the screen.
-    if (s.menuBlur) {
+    if (s.menuBlur && f.menuBlurPasses) {
         simple(POSTFX_PASS_DOWNSAMPLE, POSTFX_MENU_HALF, f.effects ? POSTFX_OUT : POSTFX_SOURCE, 0, 0);
         simple(POSTFX_PASS_DOWNSAMPLE, POSTFX_MENU0, POSTFX_MENU_HALF, 0, 0);
         for (int i = 0; i < 2; i++) {

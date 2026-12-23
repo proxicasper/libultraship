@@ -52,22 +52,26 @@ struct PostFxSettings {
     unsigned int menuBlurRequest = 0;
     bool menuBlur = false;
     uintptr_t menuBackdrop = 0;
+    // Artist Hub: the framebuffer holding the picture of the world behind the pause menu, or -1.
+    // The renderer blurs it every time the game copies the world into it.
+    int pauseBlurFb = -1;
+    float pauseBlurStrength = 3.0f; // each whole step doubles the blur
     float gameImageMin[2] = { 0.0f, 0.0f };
     float gameImageMax[2] = { 0.0f, 0.0f };
 
-    bool bloom = false;
-    float bloomStrength = 0.25f;
-    float bloomThreshold = 0.65f;
-    float bloomRadius = 0.5f;
+    bool bloom = true;
+    float bloomStrength = 0.37f;
+    float bloomThreshold = 0.04f;
+    float bloomRadius = 0.59f;
 
     bool ambientOcclusion = false;
     float aoStrength = 1.0f;
     float aoRadius = 8.0f;
 
-    bool haze = false;
-    float hazeAmount = 0.25f;
-    float hazeDistance = 3500.0f;
-    float hazeStart = 1500.0f;
+    bool haze = true;
+    float hazeAmount = 0.78f;
+    float hazeDistance = 4646.8f;
+    float hazeStart = 0.0f;
 
     // Godlight: beams of sunlight past whatever stands between the camera and the sun.
     bool godlight = false;

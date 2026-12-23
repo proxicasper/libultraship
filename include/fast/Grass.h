@@ -134,6 +134,7 @@ struct GrassField {
     float windClock = 0.0f; // set when drawn: GrassFrame::time, so sounds can follow the gusts
     float windShine = 0.0f; // how much passing gusts brighten the grass
     float windLoose = 0.0f; // how much the parts of a plant move by themselves
+    float contrast = 1.0f;  // contrast of the plants and the ground under them; 1: unchanged
 };
 GrassField& GetGrassField();
 

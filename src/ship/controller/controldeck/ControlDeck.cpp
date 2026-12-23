@@ -77,6 +77,19 @@ bool ControlDeck::GamepadGameInputBlocked() {
                Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_IMGUI_CONTROLLER_NAV, 0);
 }
 
+void ControlDeck::KeepFromGame(bool rightStick, const std::unordered_set<int32_t>& sdlButtons) {
+    mRightStickKept = rightStick;
+    mKeptButtons = sdlButtons;
+}
+
+bool ControlDeck::RightStickKeptFromGame() {
+    return mRightStickKept;
+}
+
+bool ControlDeck::ButtonKeptFromGame(int32_t sdlButton) {
+    return mKeptButtons.contains(sdlButton);
+}
+
 bool ControlDeck::KeyboardGameInputBlocked() {
     // block keyboard input when typing in imgui
     ImGuiWindow* activeIDWindow = ImGui::GetCurrentContext()->ActiveIdWindow;

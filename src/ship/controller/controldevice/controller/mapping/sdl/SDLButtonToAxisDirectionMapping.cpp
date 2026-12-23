@@ -17,7 +17,7 @@ SDLButtonToAxisDirectionMapping::SDLButtonToAxisDirectionMapping(uint8_t portInd
 }
 
 float SDLButtonToAxisDirectionMapping::GetNormalizedAxisDirectionValue() {
-    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
+    if (BlockedFromGame()) {
         return 0.0f;
     }
 

@@ -29,6 +29,9 @@ class SDLButtonToAnyMapping : virtual public ControllerInputMapping {
     /** @brief Returns the human-readable name of the SDL gamepad device. */
     std::string GetPhysicalDeviceName() override;
 
+    /** @brief Returns true if the game shouldn't see this button right now. */
+    bool BlockedFromGame();
+
   protected:
     SDL_GameControllerButton mControllerButton;
 

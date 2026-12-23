@@ -41,6 +41,9 @@ class SDLAxisDirectionToAnyMapping : virtual public ControllerInputMapping {
      */
     bool AxisIsStick();
 
+    /** @brief Returns true if the game shouldn't see this axis right now. */
+    bool BlockedFromGame();
+
   protected:
     SDL_GameControllerAxis mControllerAxis;
     AxisDirection mAxisDirection;

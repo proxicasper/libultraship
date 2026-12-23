@@ -100,6 +100,10 @@ class GfxRenderingAPI {
     virtual void* PostProcess(int fbId, const PostFxSettings& settings) {
         return GetFramebufferTextureId(fbId);
     }
+    // Artist Hub: blurs the picture in framebuffer fbId where it is (dual Kawase blur).
+    // Each whole step of strength doubles the blur.
+    virtual void BlurFramebuffer(int fbId, float strength) {
+    }
     // Artist Hub: draws the modern sky into framebuffer fbId, in the middle of the game's frame.
     // drawingFbId is the framebuffer the game is drawing to, which carries on afterwards.
     virtual void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) {

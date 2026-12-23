@@ -198,6 +198,7 @@
 #define G_SETTILESIZE_INTERP 0x45
 #define G_SETTARGETINTERPINDEX 0x46
 #define G_SETTILESIZE_LERP 0x4a
+#define G_RECTSHIFT_LERP 0x4c
 
 /*
  * The following commands are the "generated" RDP commands; the user
@@ -3327,6 +3328,19 @@ typedef union Gfx {
         __gDPSetTileSizeLerpCoord(_g[3], w1, ult1);                                  \
         __gDPSetTileSizeLerpCoord(_g[4], w0, lrs1);                                  \
         __gDPSetTileSizeLerpCoord(_g[4], w1, lrt1);                                  \
+    })
+// Moves the rectangles drawn after it sideways, by `from` screen pixels on the previous game frame's drawing and `to`
+// on this one's, and in between on the frames drawn between the two (frame interpolation). Two Gfx long; set 0, 0 to
+// stop. For HUD pictures that slide, which would otherwise only move on game frames.
+#define gDPSetRectShiftLerp(pkt, from, to)                       \
+    _DW({                                                        \
+        Gfx* _g = (Gfx*)(pkt);                                   \
+        float _from = (from);                                    \
+        float _to = (to);                                        \
+        _g[0].words.w0 = _SHIFTL(G_RECTSHIFT_LERP, 24, 8);       \
+        _g[0].words.w1 = *(uint32_t*)&_from;                     \
+        _g[1].words.w0 = *(uint32_t*)&_to;                       \
+        _g[1].words.w1 = 0;                                      \
     })
 #define gDPSetTileSize(pkt, t, uls, ult, lrs, lrt) gDPLoadTileGeneric(pkt, G_SETTILESIZE, t, uls, ult, lrs, lrt)
 #define gsDPSetTileSize(t, uls, ult, lrs, lrt) gsDPLoadTileGeneric(G_SETTILESIZE, t, uls, ult, lrs, lrt)

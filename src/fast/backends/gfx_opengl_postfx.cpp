@@ -4,6 +4,7 @@
 #if defined(ENABLE_OPENGL) && !defined(USE_OPENGLES)
 
 #include <chrono>
+#include <cmath>
 #include <stdio.h>
 #include <string>
 #include <unordered_map>
@@ -79,6 +80,9 @@ struct PostFxGL {
     GLint locView = -1, locNear = -1, locCutOut = -1;
 };
 PostFxGL sFx;
+
+bool BlurReady();
+GLuint MenuBackdrop(GLuint shown, int width, int height);
 
 // Draws what casts shadows into the shadow map, as seen from the light.
 const char* kCasterVs = POSTFX_GLSL_VERSION R"GLSL(
@@ -517,12 +521,15 @@ void* GfxRenderingAPIOGL::PostProcess(int fbId, const PostFxSettings& s) {
     textures[POSTFX_SKY_SNAPSHOT] = sky;
     textures[POSTFX_DEPTH] = hasDepth ? sFx.depth : 0;
     textures[POSTFX_SHADOW_MAP] = s.shadow.ready ? sFx.shadowMap : 0;
-    const PostFxFrame frame = { w, h, effects, snapshot != 0, sky != 0, hasDepth, s.shadow.ready };
+    PostFxFrame frame = { w, h, effects, snapshot != 0, sky != 0, hasDepth, s.shadow.ready };
+    frame.menuBlurPasses = false; // the menu background is blurred below instead
     RunPostFxPasses(s, frame, [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
         DrawPass(pass, textures, params);
     });
     if (s.menuBlur) {
-        GetPostFxSettings().menuBackdrop = (uintptr_t)sFx.targets[POSTFX_MENU_SMOOTH];
+        const GLuint shown = effects ? sFx.targets[POSTFX_OUT] : fb.clrbuf;
+        const GLuint backdrop = BlurReady() ? MenuBackdrop(shown, w, h) : 0;
+        GetPostFxSettings().menuBackdrop = (uintptr_t)backdrop;
     }
     return effects ? (void*)(uintptr_t)sFx.targets[POSTFX_OUT] : GetFramebufferTextureId(fbId);
 }
@@ -834,7 +841,16 @@ out float vFog;
 }
 )GLSL";
 
-const char* kGrassFs = POSTFX_GLSL_VERSION R"GLSL(
+// Contrast for the plants and the ground under them, shared so the two always match. 1: unchanged.
+#define GRASS_CONTRAST R"GLSL(
+const vec3 kContrastMiddle = vec3(0.5); // the grey that stays the same as contrast changes
+uniform float uContrast;
+vec3 withContrast(vec3 color) {
+    return clamp(kContrastMiddle + (color - kContrastMiddle) * uContrast, 0.0, 1.0);
+}
+)GLSL"
+
+const char* kGrassFs = POSTFX_GLSL_VERSION GRASS_CONTRAST R"GLSL(
 in vec2 vUv;
 in vec3 vColor;
 in vec3 vGround;
@@ -862,7 +878,7 @@ void main() {
     if (uRootBlend > 0.0) {
         color = mix(vGround, color, smoothstep(0.0, uRootBlend, vHeight));
     }
-    oColor = vec4(mix(color, uFogColor, vFog), vTold);
+    oColor = vec4(mix(withContrast(color), uFogColor, vFog), vTold);
 }
 )GLSL";
 
@@ -896,7 +912,7 @@ void main() {
 }
 )GLSL";
 
-const char* kGrassGroundFs = POSTFX_GLSL_VERSION GRASS_UNDER R"GLSL(
+const char* kGrassGroundFs = POSTFX_GLSL_VERSION GRASS_UNDER GRASS_CONTRAST R"GLSL(
 in vec3 vPos;
 in vec3 vTint;
 in vec3 vNormal;
@@ -944,7 +960,7 @@ void main() {
     // Calm where plants stand on it; where they are left out, it has to look like them.
     float busy = mix(0.25, 1.0, missing);
     float look = 1.0 + (0.06 + clumps * (0.25 + uCover.z) + grain * 0.75) * busy + (vGust - 0.45) * 0.3 * min(uWind.z, 1.0);
-    vec3 color = mix(min(uPlant * vTint * light * look, vec3(1.0)), uFogColor, vFog);
+    vec3 color = mix(withContrast(min(uPlant * vTint * light * look, vec3(1.0))), uFogColor, vFog);
     // Light that got caught in the plants doesn't reach the ground.
     float shade = kUnderShade * (1.0 - exp(-(uCover.x + uCover.y) * grown)) * (1.0 - vFog) * (1.0 - missing);
     oColor = vec4(color * cover, 1.0 - (1.0 - cover) * (1.0 - shade));
@@ -960,7 +976,7 @@ struct GrassGl {
         GLuint vbo;
     };
     std::unordered_map<uint32_t, Cell> cells; // the plants of each cell that has been in view
-    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, farMatch, plantColor, fullUpTo, shine, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
+    GLint matrix, depthRow, eye, light, fog, fogColor, wind, time, walker, swap, farMatch, plantColor, fullUpTo, shine, contrast, loose, pictureSize, rootBlend, ambient, sunDirection, sunColor, celLit, celDark, celSun, cel, even;
     std::vector<GLuint> pictures;
 } sGrass;
 
@@ -1085,6 +1101,7 @@ bool InitGrass() {
     sGrass.fullUpTo = glGetUniformLocation(program, "uFullUpTo");
     sGrass.loose = glGetUniformLocation(program, "uLoose");
     sGrass.rootBlend = glGetUniformLocation(program, "uRootBlend");
+    sGrass.contrast = glGetUniformLocation(program, "uContrast");
     sGrass.ambient = glGetUniformLocation(program, "uAmbient");
     sGrass.sunDirection = glGetUniformLocation(program, "uSunDirection");
     sGrass.sunColor = glGetUniformLocation(program, "uSunColor");
@@ -1193,6 +1210,7 @@ void GfxRenderingAPIOGL::DrawGrass(const GrassField& field, const GrassFrame& fr
     glUniform4fv(sGrass.wind, 1, frame.wind);
     glUniform1f(sGrass.time, frame.time);
     glUniform1f(sGrass.shine, field.windShine);
+    glUniform1f(sGrass.contrast, field.contrast);
     glUniform1f(sGrass.fullUpTo, frame.fullUpTo);
     const GrassWalker& walker = field.walker;
     const bool walked = !walker.spots.empty();
@@ -1280,6 +1298,7 @@ void GfxRenderingAPIOGL::DrawGrassGround(const GrassField& field, const GrassFra
     glUniform4fv(at("uDepthRow"), 1, frame.depthRow);
     glUniform2f(at("uFog"), frame.fogMul, frame.fogOffset);
     glUniform3fv(at("uFogColor"), 1, frame.fogColor);
+    glUniform1f(at("uContrast"), field.contrast);
     glUniform4fv(at("uWind"), 1, frame.wind);
     glUniform1f(at("uTime"), frame.time);
     glUniform3fv(at("uCelLit"), 1, field.celLit);
@@ -2694,6 +2713,190 @@ void GfxRenderingAPIOGL::DrawMist(int fbId, const std::vector<MistBank>& banks, 
         glUniform3fv(at("uColor"), 1, bank.color);
         glDrawArrays(GL_TRIANGLES, 0, 36);
     }
+}
+
+// Dual Kawase blur: the picture is halved a few times, then doubled back up, with a few
+// spread-out samples at every step. Wide and soft for very little work.
+namespace {
+
+struct BlurLook {
+    int steps;    // how many times the picture is halved; each one doubles the blur
+    float spread; // how far apart the samples sit, in pixels of each step
+};
+constexpr BlurLook kMenuBlur = { 4, 1.5f }; // the game behind the settings menu
+constexpr int kMostBlurSteps = 6;
+
+// A strength where each whole step doubles the blur: whole steps halve the picture, and the
+// spread covers what is in between, so the strength changes the blur smoothly.
+BlurLook LookForStrength(float strength) {
+    strength = std::fmin(std::fmax(strength, 1.0f), (float)kMostBlurSteps);
+    const int steps = (int)std::lround(strength);
+    return { steps, std::exp2(strength - (float)steps) };
+}
+
+const char* kBlurDownFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec2 vUv;
+out vec4 oColor;
+uniform sampler2D uTex;
+uniform vec2 uOffset; // half a pixel of the picture read, times the spread
+void main() {
+    vec4 c = texture(uTex, vUv) * 4.0;
+    c += texture(uTex, vUv - uOffset);
+    c += texture(uTex, vUv + uOffset);
+    c += texture(uTex, vUv + vec2(uOffset.x, -uOffset.y));
+    c += texture(uTex, vUv - vec2(uOffset.x, -uOffset.y));
+    oColor = vec4(c.rgb / 8.0, 1.0);
+}
+)GLSL";
+
+const char* kBlurUpFs = POSTFX_GLSL_VERSION R"GLSL(
+in vec2 vUv;
+out vec4 oColor;
+uniform sampler2D uTex;
+uniform vec2 uOffset;
+void main() {
+    vec2 o = uOffset;
+    vec4 c = texture(uTex, vUv + vec2(-2.0 * o.x, 0.0));
+    c += texture(uTex, vUv + vec2(2.0 * o.x, 0.0));
+    c += texture(uTex, vUv + vec2(0.0, -2.0 * o.y));
+    c += texture(uTex, vUv + vec2(0.0, 2.0 * o.y));
+    c += texture(uTex, vUv + vec2(-o.x, o.y)) * 2.0;
+    c += texture(uTex, vUv + o) * 2.0;
+    c += texture(uTex, vUv + vec2(o.x, -o.y)) * 2.0;
+    c += texture(uTex, vUv - o) * 2.0;
+    oColor = vec4(c.rgb / 12.0, 1.0);
+}
+)GLSL";
+
+struct BlurPrograms {
+    bool tried = false;
+    GLuint down = 0, up = 0, vao = 0, fbo = 0;
+};
+BlurPrograms sBlurPrograms;
+
+// The smaller pictures one blur works through, each half the size of the one before.
+struct BlurSteps {
+    GLuint textures[kMostBlurSteps] = {};
+    int width = 0, height = 0; // of the picture they were made for
+};
+BlurSteps sPauseBlurSteps, sMenuBlurSteps;
+
+GLuint LinkBlur(const char* fragment) {
+    const GLuint vs = Compile(GL_VERTEX_SHADER, kPostFxVs), fs = Compile(GL_FRAGMENT_SHADER, fragment);
+    if (vs == 0 || fs == 0) {
+        return 0;
+    }
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
+bool BlurReady() {
+    BlurPrograms& p = sBlurPrograms;
+    if (!p.tried) {
+        p.tried = true;
+        p.down = LinkBlur(kBlurDownFs);
+        p.up = LinkBlur(kBlurUpFs);
+        glGenVertexArrays(1, &p.vao);
+        glGenFramebuffers(1, &p.fbo);
+        if (p.down == 0 || p.up == 0) {
+            fprintf(stderr, "[effects] blur disabled: setup failed\n");
+        }
+    }
+    return p.down != 0 && p.up != 0;
+}
+
+int StepSize(int full, int step) {
+    const int size = full >> (step + 1);
+    return size > 0 ? size : 1;
+}
+
+void MakeBlurSteps(BlurSteps& steps, int width, int height) {
+    if (steps.width == width && steps.height == height) {
+        return;
+    }
+    for (int i = 0; i < kMostBlurSteps; i++) {
+        MakeTexture(steps.textures[i], StepSize(width, i), StepSize(height, i));
+    }
+    steps.width = width;
+    steps.height = height;
+}
+
+// Draws texture `from` (fromWidth x fromHeight) with `program` into what is bound for drawing.
+void BlurStep(GLuint program, float spread, GLuint from, int fromWidth, int fromHeight, int toWidth, int toHeight) {
+    glViewport(0, 0, toWidth, toHeight);
+    glUseProgram(program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, from);
+    glUniform1i(glGetUniformLocation(program, "uTex"), 0);
+    glUniform2f(glGetUniformLocation(program, "uOffset"), 0.5f * spread / fromWidth, 0.5f * spread / fromHeight);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void DrawIntoStep(const BlurSteps& steps, int step) {
+    glBindFramebuffer(GL_FRAMEBUFFER, sBlurPrograms.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, steps.textures[step], 0);
+}
+
+// Blurs texture `from` (width x height). The result is the first step, at half the size.
+// Call with BlurReady() true and the GL state saved.
+GLuint Blur(const BlurLook& look, BlurSteps& steps, GLuint from, int width, int height) {
+    MakeBlurSteps(steps, width, height);
+    glBindVertexArray(sBlurPrograms.vao);
+    // Down: the picture, then each step, into the next smaller step.
+    int fromWidth = width, fromHeight = height;
+    for (int i = 0; i < look.steps; i++) {
+        DrawIntoStep(steps, i);
+        BlurStep(sBlurPrograms.down, look.spread, from, fromWidth, fromHeight, StepSize(width, i),
+                 StepSize(height, i));
+        from = steps.textures[i];
+        fromWidth = StepSize(width, i);
+        fromHeight = StepSize(height, i);
+    }
+    // Up: each step into the next larger one.
+    for (int i = look.steps - 2; i >= 0; i--) {
+        DrawIntoStep(steps, i);
+        BlurStep(sBlurPrograms.up, look.spread, steps.textures[i + 1], StepSize(width, i + 1),
+                 StepSize(height, i + 1), StepSize(width, i), StepSize(height, i));
+    }
+    return steps.textures[0];
+}
+
+// The game behind the settings menu, blurred.
+GLuint MenuBackdrop(GLuint shown, int width, int height) {
+    return Blur(kMenuBlur, sMenuBlurSteps, shown, width, height);
+}
+
+} // namespace
+
+void GfxRenderingAPIOGL::BlurFramebuffer(int fbId, float strength) {
+    if (fbId < 0 || fbId >= (int)mFrameBuffers.size()) {
+        return;
+    }
+    const FramebufferOGL& fb = mFrameBuffers[fbId];
+    const int w = (int)fb.width, h = (int)fb.height;
+    if (fb.clrbuf == 0 || fb.fbo == 0 || fb.msaa_level > 1 || w < 16 || h < 16) {
+        return;
+    }
+    const SavedState saved;
+    if (!BlurReady()) {
+        return;
+    }
+    const BlurLook look = LookForStrength(strength);
+    const GLuint blurred = Blur(look, sPauseBlurSteps, fb.clrbuf, w, h);
+    // Doubled back up into the picture itself.
+    glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
+    BlurStep(sBlurPrograms.up, look.spread, blurred, StepSize(w, 0), StepSize(h, 0), w, h);
 }
 
 } // namespace Fast

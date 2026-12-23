@@ -107,6 +107,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     bool FilmPicture(void* texture, uint32_t width, uint32_t height, int64_t number,
                      const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) override;
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
+    void BlurFramebuffer(int fbId, float strength) override;
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
     void DrawGrass(const GrassField& field, const GrassFrame& frame) override;
