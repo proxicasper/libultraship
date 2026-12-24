@@ -2,6 +2,7 @@
 #pragma once
 
 #include "gfx_rendering_api.h"
+#include "scene_painter.h"
 #include "../interpreter.h"
 
 #ifdef _MSC_VER
@@ -108,17 +109,11 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
                      const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) override;
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void BlurFramebuffer(int fbId, float strength) override;
+#ifndef USE_OPENGLES
+    ScenePainter* GetPainter() override;
+#endif
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
-    void DrawGrass(const GrassField& field, const GrassFrame& frame) override;
-    void DrawGrassGround(const GrassField& field, const GrassFrame& frame) override;
-    bool PrepareWater(int fbId, bool first) override;
-    void DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) override;
-    bool DrawsWaterfalls(int fbId) override;
-    void DrawWaterfalls(int fbId, const std::vector<Waterfall>& falls, const WaterField& field,
-                        const WaterFrame& water) override;
-    void DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
-                  const WaterFrame& frame) override;
 #endif
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;
@@ -160,6 +155,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     GLuint mPixelDepthRb = 0;
     GLuint mPixelDepthFb = 0;
     size_t mPixelDepthRbSize = 0;
+
+    std::unique_ptr<ScenePainter> mPainter; // gfx_opengl_painter.cpp
 };
 
 } // namespace Fast

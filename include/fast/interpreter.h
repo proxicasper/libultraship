@@ -17,6 +17,7 @@
 #include "fast/ucodehandlers.h"
 #include "fast/SunShadows.h"
 #include "backends/gfx_rendering_api.h"
+#include "backends/scene_art.h"
 #include "fast/debug/GfxDebugger.h"
 
 #include "fast/resource/type/Texture.h"
@@ -469,6 +470,8 @@ class Interpreter {
     bool TakeWaterfall(const LoadedVertex* const (&corners)[3], float s, float t);
     void DrawWaterfalls();
     void DrawMist();
+    SceneArt* Art();
+    std::unique_ptr<SceneArt> mArt;
     bool SetView(WaterFrame& frame);
     bool IsWater(const LoadedVertex* const (&corners)[3], float* surface = nullptr) const;
 

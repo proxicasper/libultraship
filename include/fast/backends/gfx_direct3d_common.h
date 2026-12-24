@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include "gfx_rendering_api.h"
+#include "scene_painter.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
 
@@ -71,7 +72,9 @@ struct ShaderProgramD3D11 {
 };
 
 class GfxWindowBackendDXGI;
+class ScenePainterD3D11;
 struct PostFxD3D11;
+struct FilmD3D11;
 
 class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
   public:
@@ -120,6 +123,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
+    void BlurFramebuffer(int fbId, float strength) override;
+    ScenePainter* GetPainter() override;
+    bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) override;
+    bool FilmPicture(void* texture, uint32_t width, uint32_t height, int64_t number,
+                     const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) override;
+    bool EffectsReady();
     void RestoreGameState(const D3D11_VIEWPORT* viewport);
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;
@@ -135,6 +144,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     D3D_FEATURE_LEVEL mFeatureLevel;
 
   private:
+    friend class ScenePainterD3D11;
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
 
@@ -201,6 +211,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     uint32_t mReadbackStagingH = 0;
 
     std::shared_ptr<PostFxD3D11> mPostFx; // screen effects (gfx_direct3d11_postfx.cpp)
+    std::shared_ptr<FilmD3D11> mFilm;     // while filming (gfx_direct3d11_pictures.cpp)
+    std::unique_ptr<ScenePainter> mPainter; // gfx_direct3d11_painter.cpp
 };
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,

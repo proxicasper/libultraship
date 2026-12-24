@@ -2363,7 +2363,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             }
             if (mWater.corners.empty() && !mWater.solid) {
                 Flush();
-                mFindWater = mRapi->PrepareWater(mGameFb, mWaterLayers == 0);
+                mFindWater = Art()->water.Prepare(mGameFb, mWaterLayers == 0);
             }
             // Laid at the water's own height: some of the game's is drawn a little above it, and surfaces at different
             // heights would meet in a step. With a shape from Blender these are only hidden: where they are drawn.
@@ -5012,11 +5012,21 @@ void Interpreter::DrawShadows() {
     fx.shadow.ready = mRapi->DrawShadows(mRendersToFb ? mGameFb : 0, mCasters, fx);
 }
 
+// The grass, the water, the waterfalls and the mist. Null: the graphics system in use can't draw them.
+SceneArt* Interpreter::Art() {
+    if (mArt == nullptr) {
+        if (ScenePainter* painter = mRapi->GetPainter()) {
+            mArt = std::make_unique<SceneArt>(*painter);
+        }
+    }
+    return mArt.get();
+}
+
 void Interpreter::DrawGrass() {
     GrassField& field = GetGrassField();
     double eye[4];
     EyeInModelSpace(mRsp->P_matrix, eye);
-    if (field.cells.empty() || mFbActive || fabs(eye[3]) < 1e-12) {
+    if (field.cells.empty() || mFbActive || fabs(eye[3]) < 1e-12 || Art() == nullptr) {
         return;
     }
     Flush();
@@ -5069,7 +5079,7 @@ void Interpreter::DrawGrass() {
     mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
     mRenderingState.scissor = mRdp->scissor;
     if (!frame.ranges.empty()) {
-        mRapi->DrawGrass(field, frame);
+        Art()->grass.Draw(mRendersToFb ? mGameFb : 0, field, frame);
     }
     mGrassGround = true;
 }
@@ -5078,7 +5088,7 @@ void Interpreter::DrawGrass() {
 void Interpreter::DrawGrassGround() {
     if (mGrassGround && !mFbActive) {
         Flush();
-        mRapi->DrawGrassGround(GetGrassField(), mGrassFrame);
+        Art()->grass.DrawGround(mRendersToFb ? mGameFb : 0, GetGrassField(), mGrassFrame);
     }
     mGrassGround = false;
 }
@@ -5088,7 +5098,7 @@ void Interpreter::FindWater(bool solid) {
         // Everything solid is on screen: lay it over the water among it first.
         if (!mWater.corners.empty()) {
             Flush();
-            if (mRapi->PrepareWater(mGameFb, true)) {
+            if (Art()->water.Prepare(mGameFb, true)) {
                 DrawWater();
             }
         }
@@ -5100,7 +5110,7 @@ void Interpreter::FindWater(bool solid) {
     if (solid) {
         mShapeDrawn = false; // the first of the two each picture
     }
-    mFindWater = mRendersToFb && !mFbActive && !GetWaterField().areas.empty();
+    mFindWater = mRendersToFb && !mFbActive && !GetWaterField().areas.empty() && Art() != nullptr;
 }
 
 // A level triangle of the scenery, just where the scene says there's water.
@@ -5244,7 +5254,7 @@ void Interpreter::DrawWater(bool shapeOnly) {
     mWater.under = !mWater.solid ? UnderWater(mWater.eye) : WaterFrame::kDry;
     mShapeDrawn = mShapeDrawn || (mWater.custom && mWater.layer == 0);
     FindShore(mWater);
-    mRapi->DrawWater(mGameFb, GetWaterField(), mWater);
+    Art()->water.Draw(mGameFb, GetWaterField(), mWater);
     if (!mWater.custom && !mWater.solid) {
         mSurfaces.insert(mSurfaces.end(), mWater.corners.begin(), mWater.corners.end());
     }
@@ -5253,7 +5263,7 @@ void Interpreter::DrawWater(bool shapeOnly) {
 
 // Whether the Artist Hub draws this triangle of a waterfall instead: it flows, and down into water.
 bool Interpreter::TakeWaterfall(const LoadedVertex* const (&corners)[3], float s, float t) {
-    if (!mRapi->DrawsWaterfalls(mGameFb)) {
+    if (Art() == nullptr || !Art()->waterfalls.Works(mGameFb)) {
         return false;
     }
     std::array<float, 3> places[3];
@@ -5294,7 +5304,7 @@ bool Interpreter::TakeWaterfall(const LoadedVertex* const (&corners)[3], float s
 }
 
 void Interpreter::DrawWaterfalls() {
-    if (!mFalling.empty() && mRendersToFb && !mFbActive) {
+    if (!mFalling.empty() && mRendersToFb && !mFbActive && Art() != nullptr) {
         Flush();
         WaterFrame frame;
         if (SetView(frame)) {
@@ -5314,7 +5324,7 @@ void Interpreter::DrawWaterfalls() {
             }
             const std::vector<Waterfall>& falls = mFalls;
             frame.under = UnderWater(frame.eye);
-            mRapi->DrawWaterfalls(mGameFb, falls, GetWaterField(), frame);
+            Art()->waterfalls.Draw(mGameFb, falls, GetWaterField(), frame);
             // Spray billows out where the high ones come down.
             std::vector<MistBank> spray;
             for (const Waterfall& fall : falls) {
@@ -5344,7 +5354,7 @@ void Interpreter::DrawWaterfalls() {
                 spray.push_back(bank);
             }
             if (!spray.empty()) {
-                mRapi->DrawMist(mGameFb, spray, GetWaterField(), frame);
+                Art()->mist.Draw(mGameFb, spray, GetWaterField(), frame);
             }
         }
     }
@@ -5353,14 +5363,14 @@ void Interpreter::DrawWaterfalls() {
 }
 
 void Interpreter::DrawMist() {
-    if (GetMist().empty() || !mRendersToFb || mFbActive) {
+    if (GetMist().empty() || !mRendersToFb || mFbActive || Art() == nullptr) {
         return;
     }
     Flush();
     WaterFrame frame;
     if (SetView(frame)) {
         frame.under = UnderWater(frame.eye);
-        mRapi->DrawMist(mGameFb, GetMist(), GetWaterField(), frame);
+        Art()->mist.Draw(mGameFb, GetMist(), GetWaterField(), frame);
     }
 }
 
@@ -5470,7 +5480,7 @@ bool gfx_sun_shadows_handler_custom(F3DGfx** cmd0) {
             (!GetWaterField().shape.empty() || (gfx->mWaterLayers == 0 && gfx->SetView(gfx->mWater) &&
                                                 UnderWater(gfx->mWater.eye) > WaterFrame::kDry))) {
             gfx->Flush();
-            if (gfx->mRapi->PrepareWater(gfx->mGameFb, gfx->mWaterLayers == 0)) {
+            if (gfx->Art()->water.Prepare(gfx->mGameFb, gfx->mWaterLayers == 0)) {
                 gfx->DrawWater(true);
             }
         }
@@ -6309,6 +6319,7 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
                        bool start_in_fullscreen, uint32_t width, uint32_t height, uint32_t posX, uint32_t posY) {
     mWapi = wapi;
     mRapi = rapi;
+    mArt.reset();
     mWapi->Init(game_name, rapi->GetName(), start_in_fullscreen, width, height, posX, posY);
     mRapi->Init();
     mRapi->UpdateFramebufferParameters(0, width, height, 1, false, true, true, true);

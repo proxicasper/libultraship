@@ -31,6 +31,7 @@ struct PostFxMetal {
     // The menu is drawn before the game's frame, so for one frame after a resize it still uses the
     // old background.
     MTL::Texture* retiredMenuBackdrop = nullptr;
+    bool justRetired = false;
 
     int depthWidth = 0, depthHeight = 0;
     MTL::Texture* depth = nullptr;
@@ -220,6 +221,31 @@ bool InitEffects(MTL::Device* device, PostFxMetal& fx) {
     return fx.noTexture != nullptr && fx.noDepth != nullptr;
 }
 
+// The textures the passes draw into, for a frame of w by h.
+bool MakeTargets(MTL::Device* device, PostFxMetal& fx, int w, int h) {
+    if (fx.width == w && fx.height == h) {
+        return true;
+    }
+    fx.width = fx.height = 0;
+    if (!fx.justRetired) {
+        Replace(fx.retiredMenuBackdrop, fx.targets[kMenuBackdrop]);
+        fx.targets[kMenuBackdrop] = nullptr;
+        fx.justRetired = true;
+    }
+    for (int i = kPostFxFirstTarget; i < POSTFX_TEX_COUNT; i++) {
+        int tw, th;
+        PostFxTexSize(i, w, h, tw, th);
+        Replace(fx.targets[i], MakeTexture(device, kColorFormat, tw, th,
+                                           MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead));
+        if (fx.targets[i] == nullptr) {
+            return false;
+        }
+    }
+    fx.width = w;
+    fx.height = h;
+    return true;
+}
+
 bool InitShadows(MTL::Device* device, PostFxMetal& fx) {
     NS::Error* error = nullptr;
     MTL::Library* library = device->newLibrary(ToNs(kCasterMsl), nullptr, &error);
@@ -321,7 +347,10 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
         mPostFx = new PostFxMetal();
     }
     PostFxMetal& fx = *mPostFx;
-    Replace(fx.retiredMenuBackdrop, nullptr);
+    if (!fx.justRetired) {
+        Replace(fx.retiredMenuBackdrop, nullptr);
+    }
+    fx.justRetired = false;
 
     // The passes go into the window's command buffer: it runs after the game's frame and its
     // snapshots, and before the menu is drawn on top.
@@ -342,22 +371,8 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
             return giveUp();
         }
     }
-    if (fx.width != w || fx.height != h) {
-        fx.retiredMenuBackdrop = fx.targets[POSTFX_MENU_SMOOTH];
-        fx.targets[POSTFX_MENU_SMOOTH] = nullptr;
-        bool made = true;
-        for (int i = kPostFxFirstTarget; i < POSTFX_TEX_COUNT; i++) {
-            int tw, th;
-            PostFxTexSize(i, w, h, tw, th);
-            Replace(fx.targets[i], MakeTexture(mDevice, kColorFormat, tw, th,
-                                               MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead));
-            made = made && fx.targets[i] != nullptr;
-        }
-        if (!made) {
-            return giveUp();
-        }
-        fx.width = w;
-        fx.height = h;
+    if (!MakeTargets(mDevice, fx, w, h)) {
+        return giveUp();
     }
 
     auto snapshotOf = [&](int id) -> MTL::Texture* {
@@ -402,8 +417,18 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
         DrawPass(commands, fx, pass, textures[pass.target], textures, params);
     });
 
-    // Carry on drawing to the window where it was left. The descriptor already loads what is there.
-    screen.mCommandEncoder = commands->renderCommandEncoder(screen.mRenderPassDescriptor);
+    ResumeScreenEncoder();
+
+    if (s.menuBlur) {
+        GetPostFxSettings().menuBackdrop = (uintptr_t)fx.targets[kMenuBackdrop];
+    }
+    return effects ? (void*)fx.targets[POSTFX_OUT] : GetFramebufferTextureId(fbId);
+}
+
+// Carries on drawing to the window where it was left. Its descriptor already loads what is there.
+void GfxRenderingAPIMetal::ResumeScreenEncoder() {
+    FramebufferMetal& screen = mFramebuffers[0];
+    screen.mCommandEncoder = screen.mCommandBuffer->renderCommandEncoder(screen.mRenderPassDescriptor);
     screen.mCommandEncoder->setLabel(ToNs("FrameBuffer 0 Command Encoder After Effects"));
     screen.mCommandEncoder->setDepthClipMode(MTL::DepthClipModeClamp);
     screen.mHasBoundVertexShader = false;
@@ -416,32 +441,65 @@ void* GfxRenderingAPIMetal::PostProcess(int fbId, const PostFxSettings& s) {
     screen.mLastDepthTest = -1;
     screen.mLastDepthMask = -1;
     screen.mLastZmodeDecal = -1;
-
-    if (s.menuBlur) {
-        GetPostFxSettings().menuBackdrop = (uintptr_t)fx.targets[POSTFX_MENU_SMOOTH];
-    }
-    return effects ? (void*)fx.targets[POSTFX_OUT] : GetFramebufferTextureId(fbId);
 }
 
-void GfxRenderingAPIMetal::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
+// Sets the effects up on first use. False when they can't run here.
+bool GfxRenderingAPIMetal::EffectsReady() {
     if (mPostFx == nullptr) {
         mPostFx = new PostFxMetal();
     }
     PostFxMetal& fx = *mPostFx;
-    const TextureDataMetal& target = mTextures[mFramebuffers[fbId].mTextureId];
-    FramebufferMetal& drawing = mFramebuffers[drawingFbId];
-    if (fx.failed || target.texture == nullptr || drawing.mCommandBuffer == nullptr ||
-        drawing.mCommandEncoder == nullptr) {
-        return;
-    }
-    if (!fx.initialized) {
+    if (!fx.initialized && !fx.failed) {
         fx.initialized = true;
         if (!InitEffects(mDevice, fx)) {
             fx.failed = true;
             SPDLOG_ERROR("[effects] screen effects disabled: setup failed");
-            return;
         }
     }
+    return !fx.failed;
+}
+
+void GfxRenderingAPIMetal::BlurFramebuffer(int fbId, float strength) {
+    if (fbId < 0 || fbId >= (int)mFramebuffers.size()) {
+        return;
+    }
+    const FramebufferMetal& fb = mFramebuffers[fbId];
+    const TextureDataMetal& picture = mTextures[fb.mTextureId];
+    const int w = (int)picture.width, h = (int)picture.height;
+    // In the command buffer of the frame being drawn, which the picture was copied in.
+    const int drawingFbId = mCurrentFramebuffer;
+    FramebufferMetal& drawing = mFramebuffers[drawingFbId];
+    if (picture.texture == nullptr || fb.mMsaaLevel > 1 || w < 16 || h < 16 || drawingFbId == fbId ||
+        drawing.mCommandBuffer == nullptr || drawing.mCommandEncoder == nullptr || !EffectsReady()) {
+        return;
+    }
+    PostFxMetal& fx = *mPostFx;
+    if (!MakeTargets(mDevice, fx, w, h)) {
+        fx.failed = true;
+        SPDLOG_ERROR("[effects] screen effects disabled: the picture could not be blurred");
+        return;
+    }
+    MTL::Texture* textures[POSTFX_TEX_COUNT];
+    for (int i = 0; i < POSTFX_TEX_COUNT; i++) {
+        textures[i] = fx.targets[i];
+    }
+    textures[POSTFX_SOURCE] = picture.texture;
+    drawing.mCommandEncoder->endEncoding();
+    RunBlurInPlace(BlurLookForStrength(strength), w, h,
+                   [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
+                       DrawPass(drawing.mCommandBuffer, fx, pass, textures[pass.target], textures, params);
+                   });
+    ResumeEncoder(drawingFbId);
+}
+
+void GfxRenderingAPIMetal::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
+    const TextureDataMetal& target = mTextures[mFramebuffers[fbId].mTextureId];
+    FramebufferMetal& drawing = mFramebuffers[drawingFbId];
+    if (target.texture == nullptr || drawing.mCommandBuffer == nullptr || drawing.mCommandEncoder == nullptr ||
+        !EffectsReady()) {
+        return;
+    }
+    PostFxMetal& fx = *mPostFx;
     const PostFxPass pass = { POSTFX_PASS_SKY, POSTFX_OUT, (int)target.width, (int)target.height, {} };
     MTL::Texture* const textures[POSTFX_TEX_COUNT] = {};
     float params[kPostFxParams][4] = {};

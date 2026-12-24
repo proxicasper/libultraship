@@ -120,6 +120,7 @@ struct PostFxD3D11 {
     // The menu is drawn before the game's frame, so for one frame after a resize it still uses the
     // old background.
     ComPtr<ID3D11ShaderResourceView> retiredMenuBackdrop;
+    bool justRetired = false;
 
     int depthWidth = 0, depthHeight = 0;
     ComPtr<ID3D11Texture2D> depth;
@@ -224,6 +225,28 @@ bool MakeTarget(ID3D11Device* device, PostFxD3D11::Target& out, int w, int h) {
     return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, out.texture.GetAddressOf())) &&
            SUCCEEDED(device->CreateRenderTargetView(out.texture.Get(), nullptr, out.target.GetAddressOf())) &&
            SUCCEEDED(device->CreateShaderResourceView(out.texture.Get(), nullptr, out.view.GetAddressOf()));
+}
+
+// The textures the passes draw into, for a frame of w by h.
+bool MakeTargets(ID3D11Device* device, PostFxD3D11& fx, int w, int h) {
+    if (fx.width == w && fx.height == h) {
+        return true;
+    }
+    fx.width = fx.height = 0;
+    if (!fx.justRetired) {
+        fx.retiredMenuBackdrop = fx.targets[kMenuBackdrop].view;
+        fx.justRetired = true;
+    }
+    for (int i = kPostFxFirstTarget; i < POSTFX_TEX_COUNT; i++) {
+        int tw, th;
+        PostFxTexSize(i, w, h, tw, th);
+        if (!MakeTarget(device, fx.targets[i], tw, th)) {
+            return false;
+        }
+    }
+    fx.width = w;
+    fx.height = h;
+    return true;
 }
 
 // Copies the game's depth buffer, so it can be read later and kept while the game is paused.
@@ -421,7 +444,10 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
         mPostFx = std::make_shared<PostFxD3D11>();
     }
     PostFxD3D11& fx = *mPostFx;
-    fx.retiredMenuBackdrop.Reset();
+    if (!fx.justRetired) {
+        fx.retiredMenuBackdrop.Reset();
+    }
+    fx.justRetired = false;
     if (!source.resource_view || w < 16 || h < 16 || fx.failed || (!effects && !s.menuBlur)) {
         return GetFramebufferTextureId(fbId);
     }
@@ -429,7 +455,7 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
         fx.failed = true;
         // Still on screen this frame if the menu is open.
         if (!fx.retiredMenuBackdrop) {
-            fx.retiredMenuBackdrop = fx.targets[POSTFX_MENU_SMOOTH].view;
+            fx.retiredMenuBackdrop = fx.targets[kMenuBackdrop].view;
         }
         GetPostFxSettings().menuBackdrop = 0;
         SPDLOG_ERROR("[effects] screen effects disabled: setup failed");
@@ -441,17 +467,8 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
             return giveUp();
         }
     }
-    if (fx.width != w || fx.height != h) {
-        fx.retiredMenuBackdrop = fx.targets[POSTFX_MENU_SMOOTH].view;
-        for (int i = kPostFxFirstTarget; i < POSTFX_TEX_COUNT; i++) {
-            int tw, th;
-            PostFxTexSize(i, w, h, tw, th);
-            if (!MakeTarget(mDevice.Get(), fx.targets[i], tw, th)) {
-                return giveUp();
-            }
-        }
-        fx.width = w;
-        fx.height = h;
+    if (!MakeTargets(mDevice.Get(), fx, w, h)) {
+        return giveUp();
     }
 
     auto snapshotOf = [&](int id) -> ID3D11ShaderResourceView* {
@@ -506,7 +523,7 @@ void* GfxRenderingAPIDX11::PostProcess(int fbId, const PostFxSettings& s) {
         return giveUp();
     }
     if (s.menuBlur) {
-        GetPostFxSettings().menuBackdrop = (uintptr_t)views[POSTFX_MENU_SMOOTH];
+        GetPostFxSettings().menuBackdrop = (uintptr_t)views[kMenuBackdrop];
     }
     return effects ? (void*)views[POSTFX_OUT] : GetFramebufferTextureId(fbId);
 }
@@ -532,24 +549,29 @@ void GfxRenderingAPIDX11::RestoreGameState(const D3D11_VIEWPORT* viewport) {
     }
 }
 
-void GfxRenderingAPIDX11::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
-    const FramebufferDX11& fb = mFrameBuffers[fbId];
-    const TextureData& target = mTextures[fb.texture_id];
+// Sets the effects up on first use. False when they can't run here.
+bool GfxRenderingAPIDX11::EffectsReady() {
     if (!mPostFx) {
         mPostFx = std::make_shared<PostFxD3D11>();
     }
     PostFxD3D11& fx = *mPostFx;
-    if (!fb.render_target_view || target.width == 0 || target.height == 0 || fx.failed) {
-        return;
-    }
-    if (!fx.initialized) {
+    if (!fx.initialized && !fx.failed) {
         fx.initialized = true;
         if (!InitEffects(mDevice.Get(), mD3dCompile, fx)) {
             fx.failed = true;
             SPDLOG_ERROR("[effects] screen effects disabled: setup failed");
-            return;
         }
     }
+    return !fx.failed;
+}
+
+void GfxRenderingAPIDX11::DrawSky(int fbId, int drawingFbId, const PostFxSettings& s) {
+    const FramebufferDX11& fb = mFrameBuffers[fbId];
+    const TextureData& target = mTextures[fb.texture_id];
+    if (!fb.render_target_view || target.width == 0 || target.height == 0 || !EffectsReady()) {
+        return;
+    }
+    PostFxD3D11& fx = *mPostFx;
     D3D11_VIEWPORT previousViewport = {};
     UINT viewportCount = 1;
     mContext->RSGetViewports(&viewportCount, &previousViewport);
@@ -562,6 +584,45 @@ void GfxRenderingAPIDX11::DrawSky(int fbId, int drawingFbId, const PostFxSetting
     if (!DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, fb.render_target_view.Get(), views, params)) {
         fx.failed = true;
         SPDLOG_ERROR("[effects] screen effects disabled: the sky could not be drawn");
+    }
+    RestoreGameState(viewportCount > 0 ? &previousViewport : nullptr);
+}
+
+void GfxRenderingAPIDX11::BlurFramebuffer(int fbId, float strength) {
+    if (fbId < 0 || fbId >= (int)mFrameBuffers.size()) {
+        return;
+    }
+    const FramebufferDX11& fb = mFrameBuffers[fbId];
+    const TextureData& picture = mTextures[fb.texture_id];
+    const int w = (int)picture.width, h = (int)picture.height;
+    if (!fb.render_target_view || !picture.resource_view || fb.msaa_level > 1 || w < 16 || h < 16 || !EffectsReady()) {
+        return;
+    }
+    PostFxD3D11& fx = *mPostFx;
+    D3D11_VIEWPORT previousViewport = {};
+    UINT viewportCount = 1;
+    mContext->RSGetViewports(&viewportCount, &previousViewport);
+
+    bool ok = MakeTargets(mDevice.Get(), fx, w, h);
+    if (ok) {
+        ID3D11ShaderResourceView* views[POSTFX_TEX_COUNT];
+        for (int i = 0; i < POSTFX_TEX_COUNT; i++) {
+            views[i] = fx.targets[i].view.Get();
+        }
+        views[POSTFX_SOURCE] = picture.resource_view.Get();
+        BeginPasses(mContext.Get(), fx);
+        RunBlurInPlace(BlurLookForStrength(strength), w, h,
+                       [&](const PostFxPass& pass, const float(&params)[kPostFxParams][4]) {
+                           ID3D11RenderTargetView* target = pass.target == POSTFX_SOURCE
+                                                                ? fb.render_target_view.Get()
+                                                                : fx.targets[pass.target].target.Get();
+                           ok = ok && DrawPass(mDevice.Get(), mContext.Get(), mD3dCompile, fx, pass, target, views,
+                                               params);
+                       });
+    }
+    if (!ok) {
+        fx.failed = true;
+        SPDLOG_ERROR("[effects] screen effects disabled: the picture could not be blurred");
     }
     RestoreGameState(viewportCount > 0 ? &previousViewport : nullptr);
 }

@@ -469,16 +469,15 @@ float3 shadowTint(float2 uv) {
     float slant = saturate(facing);
     float3 from = pos + n * texel * (0.6 + 2.9 * sqrt(1.0 - slant * slant));
     if (known) {
-        // Where its triangles turn away from the light a model would shade itself in flat patches: start further out.
-        // Not where the light still falls on them, however low: the foot of a wall would be lit through it.
-        from += P[31].xyz * (30.0 * (1.0 - smoothstep(0.0, 0.06, facing)));
-    }
-    if (known) {
         // In a gap a pixel wide the direction above is a guess, which can lead into the ground and make a black speck.
         // Toward the eye instead, and a little up: that way is always open, as the pixel can be seen.
         float3 open = normalize(toEye / max(length(toEye), 1.0) + float3(0.0, 0.5, 0.0));
         float apart = max(standsApart(uv, float2(px.x, 0.0)), standsApart(uv, float2(0.0, px.y)));
         from = lerp(from, pos + open * texel * 4.0, smoothstep(0.3, 1.0, apart));
+        // Where its triangles turn away from the light a model would shade itself in flat patches: start further out.
+        // Not where the light still falls on them, however low: the foot of a wall would be lit through it.
+        // After the above, or the edges between those triangles would show as dark lines.
+        from += P[31].xyz * (30.0 * (1.0 - smoothstep(0.0, 0.06, facing)));
     }
     float4 place = shadowPlace(from);
     float shade = place.w > 1.5 ? 0.0 : 1.0 - lightReaching(place);
@@ -495,7 +494,9 @@ float3 shadowTint(float2 uv) {
     float wanted = lerp(now, lerp(max(now, tone), tone, shade), P[31].w);
     return tint * min(lightColour(wanted, without) / max(lightColour(now, without), float3(0.001, 0.001, 0.001)), 4.0);
 }
-
+)FX"
+    // In two pieces: Windows allows about 16000 characters in one.
+    R"FX(
 // How much of the way to a pixel lies in the light, 0..1; further away counts for more air.
 float lightInAir(float2 uv, float2 fragCoord) {
     float3 toPixel = worldAt(uv) - P[30].xyz;
@@ -634,6 +635,29 @@ float4 postFxMain(float2 vUv, float2 fragCoord) {
     if (PASS == 11) {
         // 11: depth of field
         return depthOfField(vUv);
+    }
+    if (PASS == 12) {
+        // 12: wide blur, one step smaller
+        float2 o = 0.5 * P[0].z * P[0].xy;
+        float3 c = TEX(uTex0, vUv).rgb * 4.0;
+        c += TEX(uTex0, vUv - o).rgb;
+        c += TEX(uTex0, vUv + o).rgb;
+        c += TEX(uTex0, vUv + float2(o.x, -o.y)).rgb;
+        c += TEX(uTex0, vUv - float2(o.x, -o.y)).rgb;
+        return float4(c / 8.0, 1.0);
+    }
+    if (PASS == 13) {
+        // 13: wide blur, one step larger
+        float2 o = 0.5 * P[0].z * P[0].xy;
+        float3 c = TEX(uTex0, vUv + float2(-2.0 * o.x, 0.0)).rgb;
+        c += TEX(uTex0, vUv + float2(2.0 * o.x, 0.0)).rgb;
+        c += TEX(uTex0, vUv + float2(0.0, -2.0 * o.y)).rgb;
+        c += TEX(uTex0, vUv + float2(0.0, 2.0 * o.y)).rgb;
+        c += TEX(uTex0, vUv + float2(-o.x, o.y)).rgb * 2.0;
+        c += TEX(uTex0, vUv + o).rgb * 2.0;
+        c += TEX(uTex0, vUv + float2(o.x, -o.y)).rgb * 2.0;
+        c += TEX(uTex0, vUv - o).rgb * 2.0;
+        return float4(c / 12.0, 1.0);
     }
     // 10: composite
     float3 src = TEX(uTex0, vUv).rgb;

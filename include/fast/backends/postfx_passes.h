@@ -31,13 +31,17 @@ enum PostFxTex {
     POSTFX_AIR1,
     POSTFX_OUT, // the frame with the effects on it
     POSTFX_DOF, // depth of field, halfway
-    POSTFX_MENU_HALF,
-    POSTFX_MENU0,
-    POSTFX_MENU1,
-    POSTFX_MENU_SMOOTH, // the blurred menu background
+    POSTFX_BLUR0, // the steps of the wide blur, each half the size of the one before
+    POSTFX_BLUR1,
+    POSTFX_BLUR2,
+    POSTFX_BLUR3,
+    POSTFX_BLUR4,
+    POSTFX_BLUR5,
     POSTFX_TEX_COUNT,
 };
 constexpr int kPostFxFirstTarget = POSTFX_HALF0;
+constexpr PostFxTex kMenuBackdrop = POSTFX_BLUR0; // the blurred game behind the settings menu
+constexpr int kMostBlurSteps = POSTFX_BLUR5 - POSTFX_BLUR0 + 1;
 
 enum PostFxPassType {
     POSTFX_PASS_BRIGHT,
@@ -52,6 +56,8 @@ enum PostFxPassType {
     POSTFX_PASS_AIR,
     POSTFX_PASS_COMPOSITE,
     POSTFX_PASS_DOF,
+    POSTFX_PASS_BLUR_SHRINK, // the wide blur, one step smaller
+    POSTFX_PASS_BLUR_GROW,   // and one step larger
     POSTFX_PASS_COUNT,
 };
 
@@ -61,7 +67,7 @@ enum PostFxPassType {
 constexpr int kPostFxInputs = 8;
 
 // Shader parameters, packed so the same layout serves every backend:
-//  P[0] texel.xy, blur direction.xy
+//  P[0] texel.xy, blur direction.xy (wide blur: how far apart the samples sit)
 //  P[1] bloom strength, threshold, radius, pass
 //  P[2] AO strength, AO radius, zNear, zFar
 //  P[3] haze amount, haze distance, haze start, night
@@ -112,7 +118,6 @@ struct PostFxFrame {
     bool hasSkySnapshot;
     bool hasDepth;
     bool hasShadowMap = false;
-    bool menuBlurPasses = true; // false when the backend blurs the menu background itself
 };
 
 inline bool PostFxWantsDepth(const PostFxSettings& s) {
@@ -152,15 +157,19 @@ inline void PostFxTexSize(int tex, int w, int h, int& outW, int& outH) {
         case POSTFX_SUN1:
         case POSTFX_AIR0:
         case POSTFX_AIR1:
-        case POSTFX_MENU_HALF:
-        case POSTFX_MENU_SMOOTH:
             divide = 2;
             break;
         case POSTFX_QUARTER0:
         case POSTFX_QUARTER1:
-        case POSTFX_MENU0:
-        case POSTFX_MENU1:
             divide = 4;
+            break;
+        case POSTFX_BLUR0:
+        case POSTFX_BLUR1:
+        case POSTFX_BLUR2:
+        case POSTFX_BLUR3:
+        case POSTFX_BLUR4:
+        case POSTFX_BLUR5:
+            divide = 2 << (tex - POSTFX_BLUR0);
             break;
         default:
             break;
@@ -280,9 +289,53 @@ inline void FillShadowParams(const PostFxSettings& s, int w, int h, float (&P)[k
     P[2][3] = s.shadow.zFar;
 }
 
+// The wide blur (dual Kawase): the picture is halved a few times, then doubled back up, with a few spread-out
+// samples at every step. Wide and soft for very little work.
+struct BlurLook {
+    int steps;    // how many times the picture is halved; each one doubles the blur
+    float spread; // how far apart the samples sit, in pixels of each step
+};
+constexpr BlurLook kMenuBlur = { 4, 1.5f }; // the game behind the settings menu
+
+// A strength where each whole step doubles the blur: whole steps halve the picture, and the spread covers what is in
+// between, so the strength changes the blur smoothly.
+inline BlurLook BlurLookForStrength(float strength) {
+    strength = std::fmin(std::fmax(strength, 1.0f), (float)kMostBlurSteps);
+    const int steps = (int)std::lround(strength);
+    return { steps, std::exp2(strength - (float)steps) };
+}
+
+// One step of the wide blur, in a frame of w by h.
+template <typename Draw>
+void RunBlurStep(PostFxPassType type, PostFxTex from, PostFxTex target, float spread, int w, int h, Draw&& draw) {
+    PostFxPass pass = { type, target, 0, 0, { from } };
+    PostFxTexSize(target, w, h, pass.width, pass.height);
+    int fromW, fromH;
+    PostFxTexSize(from, w, h, fromW, fromH);
+    const float P[kPostFxParams][4] = { { 1.0f / (float)fromW, 1.0f / (float)fromH, spread }, { 0, 0, 0, (float)type } };
+    draw(pass, P);
+}
+
+// Blurs `from`, a texture as large as the frame. The result is POSTFX_BLUR0, at half the size.
+template <typename Draw> void RunBlurPasses(const BlurLook& look, PostFxTex from, int w, int h, Draw&& draw) {
+    auto step = [](int i) { return (PostFxTex)(POSTFX_BLUR0 + i); };
+    for (int i = 0; i < look.steps; i++) {
+        RunBlurStep(POSTFX_PASS_BLUR_SHRINK, i == 0 ? from : step(i - 1), step(i), look.spread, w, h, draw);
+    }
+    for (int i = look.steps - 2; i >= 0; i--) {
+        RunBlurStep(POSTFX_PASS_BLUR_GROW, step(i + 1), step(i), look.spread, w, h, draw);
+    }
+}
+
+// Blurs POSTFX_SOURCE in place.
+template <typename Draw> void RunBlurInPlace(const BlurLook& look, int w, int h, Draw&& draw) {
+    RunBlurPasses(look, POSTFX_SOURCE, w, h, draw);
+    RunBlurStep(POSTFX_PASS_BLUR_GROW, POSTFX_BLUR0, POSTFX_SOURCE, look.spread, w, h, draw);
+}
+
 // Calls draw(const PostFxPass&, const float (&P)[kPostFxParams][4]) for every pass of this frame, in order.
 // Afterwards the frame to show is POSTFX_OUT when f.effects is set (POSTFX_SOURCE otherwise), and
-// the menu background is in POSTFX_MENU_SMOOTH when s.menuBlur is set.
+// the menu background is in kMenuBackdrop when s.menuBlur is set.
 template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const PostFxFrame& f, Draw&& draw) {
     float P[kPostFxParams][4] = {};
     FillPostFxParams(s, f, P);
@@ -383,17 +436,8 @@ template <typename Draw> void RunPostFxPasses(const PostFxSettings& s, const Pos
         }
     }
 
-    // Menu background: the shown frame blurred at a quarter of its size, then smoothed back up
-    // to half size so it shows as a soft blur rather than blocks when stretched over the screen.
-    if (s.menuBlur && f.menuBlurPasses) {
-        simple(POSTFX_PASS_DOWNSAMPLE, POSTFX_MENU_HALF, f.effects ? POSTFX_OUT : POSTFX_SOURCE, 0, 0);
-        simple(POSTFX_PASS_DOWNSAMPLE, POSTFX_MENU0, POSTFX_MENU_HALF, 0, 0);
-        for (int i = 0; i < 2; i++) {
-            simple(POSTFX_PASS_BLUR, POSTFX_MENU1, POSTFX_MENU0, 1, 0);
-            simple(POSTFX_PASS_BLUR, POSTFX_MENU0, POSTFX_MENU1, 0, 1);
-        }
-        simple(POSTFX_PASS_BLUR, POSTFX_MENU_HALF, POSTFX_MENU0, 0.5f, 0);
-        simple(POSTFX_PASS_BLUR, POSTFX_MENU_SMOOTH, POSTFX_MENU_HALF, 0, 1);
+    if (s.menuBlur) {
+        RunBlurPasses(kMenuBlur, f.effects ? POSTFX_OUT : POSTFX_SOURCE, f.width, f.height, draw);
     }
 }
 

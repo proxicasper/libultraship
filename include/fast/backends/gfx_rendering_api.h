@@ -6,12 +6,11 @@
 #include <unordered_map>
 #include <set>
 #include "imconfig.h"
-#include "fast/Grass.h"
-#include "fast/Water.h"
 #include "fast/PostFx.h"
 
 namespace Fast {
 struct ShaderProgram;
+class ScenePainter;
 
 struct GfxClipParameters {
     bool z_is_from_0_to_1;
@@ -85,8 +84,6 @@ class GfxRenderingAPI {
     virtual std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) = 0;
     virtual void* GetFramebufferTextureId(int fbId) = 0;
-    // Artist Hub screen effects: process framebuffer fbId and return the texture to show
-    // instead. Backends without effects return the framebuffer's own texture.
     // Reads a finished picture (what PostProcess returned) as RGBA, top row first. False when that isn't possible.
     virtual bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) {
         return false;
@@ -97,6 +94,8 @@ class GfxRenderingAPI {
                              const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) {
         return false;
     }
+    // Artist Hub screen effects: process framebuffer fbId and return the texture to show
+    // instead. Backends without effects return the framebuffer's own texture.
     virtual void* PostProcess(int fbId, const PostFxSettings& settings) {
         return GetFramebufferTextureId(fbId);
     }
@@ -113,30 +112,10 @@ class GfxRenderingAPI {
     virtual bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) {
         return false;
     }
-    // Artist Hub: draws the painted grass in frame.ranges into the framebuffer, viewport and scissor in use.
-    virtual void DrawGrass(const GrassField& field, const GrassFrame& frame) {
-    }
-    // Artist Hub: over the ground it grows on, the grass's colour where plants are left out, and its shade.
-    virtual void DrawGrassGround(const GrassField& field, const GrassFrame& frame) {
-    }
-    // Artist Hub: keeps a copy of framebuffer fbId before its water is drawn, with its depth the first time in a
-    // picture. False when it can't, e.g. with MSAA.
-    virtual bool PrepareWater(int fbId, bool first) {
-        return false;
-    }
-    // Artist Hub: draws over the water in framebuffer fbId, in the viewport and scissor in use.
-    virtual void DrawWater(int fbId, const WaterField& field, const WaterFrame& frame) {
-    }
-    // Artist Hub: the same for mist, over everything drawn so far.
-    // The Artist Hub's waterfalls, in place of the game's. water: the surfaces in view, which hide what's below them.
-    virtual bool DrawsWaterfalls(int fbId) {
-        return false;
-    }
-    virtual void DrawWaterfalls(int fbId, const std::vector<Waterfall>& falls, const WaterField& field,
-                                const WaterFrame& water) {
-    }
-    virtual void DrawMist(int fbId, const std::vector<MistBank>& banks, const WaterField& field,
-                          const WaterFrame& frame) {
+    // Artist Hub: draws the grass, the water, the waterfalls and the mist (scene_art.h) into the middle of the game's
+    // frame. Null: this backend can't, and they are left out.
+    virtual ScenePainter* GetPainter() {
+        return nullptr;
     }
     virtual void SelectTextureFb(int fbId) = 0;
     virtual void DeleteTexture(uint32_t texId) = 0;

@@ -8,6 +8,7 @@
 #ifdef __APPLE__
 
 #include "gfx_rendering_api.h"
+#include "scene_painter.h"
 #include "../interpreter.h"
 
 #include <imgui_impl_sdl2.h>
@@ -58,6 +59,8 @@ struct hash_pair_shader_ids {
 namespace Fast {
 
 struct PostFxMetal;
+struct FilmMetal;
+class ScenePainterMetal;
 
 struct ShaderProgramMetal {
     uint64_t shader_id0;
@@ -176,7 +179,16 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     void* PostProcess(int fbId, const PostFxSettings& settings) override;
     void DrawSky(int fbId, int drawingFbId, const PostFxSettings& settings) override;
     bool DrawShadows(int fbId, const ShadowCasters& casters, const PostFxSettings& settings) override;
+    void BlurFramebuffer(int fbId, float strength) override;
+    ScenePainter* GetPainter() override;
+    bool ReadPicture(void* texture, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba) override;
+    bool FilmPicture(void* texture, uint32_t width, uint32_t height, int64_t number,
+                     const std::function<void(const uint8_t* rgba, int64_t number)>& arrived) override;
+    bool EffectsReady();
     void ResumeEncoder(int fbId);
+    void ResumeScreenEncoder();
+    MTL::Buffer* CopyToBuffer(MTL::Texture* texture, MTL::Buffer* buffer);
+    void WaitForDrawing();
     void SelectTextureFb(int fbId) override;
     void DeleteTexture(uint32_t texId) override;
     void SetTextureFilter(FilteringMode mode) override;
@@ -190,6 +202,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     bool MetalInit(SDL_Renderer* renderer);
 
   private:
+    friend class ScenePainterMetal;
     bool NonUniformThreadGroupSupported();
     void SetupScreenFramebuffer(uint32_t width, uint32_t height);
     // Elements that only need to be setup once
@@ -248,6 +261,8 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     bool mNonUniformThreadgroupSupported;
 
     PostFxMetal* mPostFx = nullptr; // screen effects (gfx_metal_postfx.cpp)
+    FilmMetal* mFilm = nullptr;     // while filming (gfx_metal_pictures.cpp)
+    std::unique_ptr<ScenePainter> mPainter; // gfx_metal_painter.cpp
 };
 
 } // namespace Fast
