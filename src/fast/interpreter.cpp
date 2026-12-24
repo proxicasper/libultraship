@@ -5114,7 +5114,7 @@ void Interpreter::FindWater(bool solid) {
 }
 
 // A level triangle of the scenery, just where the scene says there's water.
-bool Interpreter::IsWater(const LoadedVertex* const (&corners)[3], float* surface) const {
+bool Interpreter::IsWater(LoadedVertex* const (&corners)[3], float* surface) const {
     const float y = corners[0]->casterPos[1];
     const bool marked = (mRsp->extra_geometry_mode & G_EX_WATER) != 0; // sure to be water, even where there's a floor
     if ((!marked && (mRsp->extra_geometry_mode & G_EX_SCENERY) == 0) || fabsf(corners[1]->casterPos[1] - y) > 1.0f ||
@@ -5262,7 +5262,7 @@ void Interpreter::DrawWater(bool shapeOnly) {
 }
 
 // Whether the Artist Hub draws this triangle of a waterfall instead: it flows, and down into water.
-bool Interpreter::TakeWaterfall(const LoadedVertex* const (&corners)[3], float s, float t) {
+bool Interpreter::TakeWaterfall(LoadedVertex* const (&corners)[3], float s, float t) {
     if (Art() == nullptr || !Art()->waterfalls.Works(mGameFb)) {
         return false;
     }

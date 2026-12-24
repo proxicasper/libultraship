@@ -467,13 +467,13 @@ class Interpreter {
     void FindWater(bool solid); // Water.h
     void DrawWater(bool shapeOnly = false);
     bool WaterWaits();
-    bool TakeWaterfall(const LoadedVertex* const (&corners)[3], float s, float t);
+    bool TakeWaterfall(LoadedVertex* const (&corners)[3], float s, float t);
     void DrawWaterfalls();
     void DrawMist();
     SceneArt* Art();
     std::unique_ptr<SceneArt> mArt;
     bool SetView(WaterFrame& frame);
-    bool IsWater(const LoadedVertex* const (&corners)[3], float* surface = nullptr) const;
+    bool IsWater(LoadedVertex* const (&corners)[3], float* surface = nullptr) const;
 
     enum class Caster { None, Solid, CutOut };
     Caster CasterKind() const;
